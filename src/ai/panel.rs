@@ -12,8 +12,13 @@ use futures::StreamExt;
 use gpui::prelude::*;
 use gpui::*;
 use gpui_component::button::{Button, ButtonVariants};
+use gpui_component::empty::{
+    Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle,
+};
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
+use gpui_component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_component::notification::Notification;
+use gpui_component::shimmer::ShimmerText;
 use gpui_component::text::TextView;
 use gpui_component::{Icon, IconName, Sizable, WindowExt};
 
@@ -95,8 +100,12 @@ pub struct AiPanel {
     /// Keys of (message index, step index) the user has toggled open in a
     /// completed message. All steps default to collapsed once streaming ends.
     open_done_steps: std::collections::HashSet<(usize, usize)>,
-    /// Scroll handle for the messages area, used to auto-scroll to bottom.
-    messages_scroll: ScrollHandle,
+    /// Scrolling state of the messages area, gpui-component's transcript list.
+    /// It owns only the list's bookkeeping — which rows exist and how tall each
+    /// was last measured — and follows the tail for as long as the reader
+    /// stays at the bottom. Kept in step with the messages by
+    /// [`Self::rows_appended`] and friends.
+    scroller: Entity<MessageScrollerState>,
     /// Scroll handle for the live (actively streaming) reasoning body. Pinned
     /// to the body's bottom on every reasoning flush, and shared with the
     /// body's wheel handler for nested-scroll containment.
@@ -135,6 +144,18 @@ const MAX_WIDTH: f32 = 640.0;
 /// reasoning/tool detail). Longer content scrolls inside the body instead of
 /// filling the whole messages area.
 const STEP_BODY_MAX_H: f32 = 320.0;
+
+/// Estimated height of a transcript row the list has not laid out yet — a
+/// short reply with its steps. Measured heights replace the estimate as rows
+/// render; it only sizes the scrollbar of a conversation that was just
+/// opened, whose rows above the viewport have never been built.
+const ROW_HEIGHT_ESTIMATE: f32 = 120.0;
+
+/// Room around the transcript and between its rows. The list carries its
+/// padding on its rows (gpui-component moves it there so the scroll extent
+/// covers it), see `render`.
+const TRANSCRIPT_INSET: f32 = 16.0;
+const TRANSCRIPT_GAP: f32 = 12.0;
 
 /// Marker value carried by the resize drag. The width is computed statelessly
 /// from the live pointer position in `on_drag_move` (panel is right-docked), so
@@ -204,6 +225,12 @@ impl AiPanel {
             }
             None => (create_session(), Vec::new()),
         };
+        // A resumed conversation opens at its latest reply: the list follows
+        // its tail from the start.
+        let scroller = cx.new(|cx| {
+            MessageScrollerState::new(messages.len(), cx)
+                .with_uniform_item_height(px(ROW_HEIGHT_ESTIMATE))
+        });
 
         Self {
             board,
@@ -223,7 +250,7 @@ impl AiPanel {
             narration_retried: false,
             open_stream_steps: HashSet::new(),
             open_done_steps: HashSet::new(),
-            messages_scroll: ScrollHandle::new(),
+            scroller,
             live_reasoning_scroll: ScrollHandle::new(),
             width: DEFAULT_WIDTH,
             active_skill: super::skills::ActiveSkill::new(),
@@ -276,7 +303,11 @@ impl AiPanel {
         let msg = ChatMessage::user(text);
         self.persist(&msg, cx);
         self.messages.push(msg);
+        self.rows_appended(1, cx);
         self.start_agent(cx);
+        // The reader just wrote to the assistant: bring them to their message
+        // and its reply, wherever in the transcript they were reading.
+        self.scroll_to_latest(cx);
     }
 
     /// Append a message to the current session's JSONL file. Failures are
@@ -387,6 +418,7 @@ impl AiPanel {
         self.open_stream_steps.clear();
         self.open_done_steps.clear();
         self.active_skill.clear();
+        self.rows_replaced(cx);
         cx.notify();
     }
 
@@ -397,8 +429,73 @@ impl AiPanel {
         self.error = None;
         self.session_id = create_session();
         self.messages.clear();
+        self.rows_replaced(cx);
         self.active_skill.clear();
         cx.notify();
+    }
+
+    // --- Transcript list bookkeeping -------------------------------------
+    //
+    // The transcript is a virtual list: `scroller` must be told whenever the
+    // rows change, or it renders rows against messages that no longer match
+    // them. A row is a stored message, plus one more for the reply streaming
+    // in (`Self::row_count`).
+
+    /// Number of rows the transcript currently holds.
+    fn row_count(&self) -> usize {
+        self.messages.len() + usize::from(self.streaming.is_some())
+    }
+
+    /// `count` rows were added at the end of the transcript.
+    fn rows_appended(&mut self, count: usize, cx: &mut Context<Self>) {
+        self.scroller
+            .update(cx, |scroller, cx| scroller.append(count, cx));
+    }
+
+    /// The reply that was streaming in ended without becoming a message (an
+    /// error, or no text at all): its row leaves the transcript.
+    fn streaming_row_removed(&mut self, cx: &mut Context<Self>) {
+        let last = self.messages.len();
+        self.scroller
+            .update(cx, |scroller, cx| scroller.splice(last..last + 1, 0, cx));
+    }
+
+    /// The whole transcript was swapped for another conversation: forget the
+    /// rows measured so far and show the latest reply.
+    fn rows_replaced(&mut self, cx: &mut Context<Self>) {
+        let count = self.row_count();
+        self.scroller
+            .update(cx, |scroller, cx| scroller.reset(count, cx));
+    }
+
+    /// Resume following the transcript and show its latest row.
+    fn scroll_to_latest(&mut self, cx: &mut Context<Self>) {
+        self.scroller
+            .update(cx, |scroller, cx| scroller.scroll_to_end(cx));
+    }
+
+    /// Keep the transcript in step with a reply streaming into its last row.
+    /// The list follows its tail by itself and re-measures the rows on screen
+    /// at every layout, so a reader at the bottom needs nothing here. A reader
+    /// who scrolled up keeps their place, but the streaming row is then out of
+    /// view and keeps the height it was last measured at: mark it for
+    /// remeasure so the scrollbar still spans the whole transcript.
+    fn follow_stream(&mut self, cx: &mut Context<Self>) {
+        let last = self.messages.len();
+        self.scroller.update(cx, |scroller, cx| {
+            if !scroller.is_following_tail() {
+                scroller.remeasure_items(last..last + 1, cx);
+            }
+        });
+    }
+
+    /// The reply that was streaming in became a stored message: same row, new
+    /// content, so it may now be a different height.
+    fn streaming_row_replaced(&mut self, cx: &mut Context<Self>) {
+        let last = self.messages.len() - 1;
+        self.scroller.update(cx, |scroller, cx| {
+            scroller.remeasure_items(last..last + 1, cx)
+        });
     }
 
     /// Switch to an existing session, loading its messages. The explorer's
@@ -416,6 +513,7 @@ impl AiPanel {
             Ok(msgs) => {
                 self.session_id = id;
                 self.messages = msgs;
+                self.rows_replaced(cx);
             }
             Err(e) => {
                 self.notice = Some(format!("加载会话失败: {e}"));
@@ -582,7 +680,7 @@ impl AiPanel {
                                     Self::apply_delta(panel, &pd);
                                 }
                                 let go = Self::handle_event(panel, ev, &board, &snapshot, cx);
-                                panel.messages_scroll.scroll_to_bottom();
+                                panel.follow_stream(cx);
                                 go
                             })
                             .unwrap_or(false);
@@ -608,11 +706,11 @@ impl AiPanel {
                                 if !pd.is_empty() {
                                     Self::apply_delta(panel, &pd);
                                 }
-                                // Scroll the parent message list to follow
-                                // both reasoning and text output. (The live
+                                // Keep the transcript in step with both
+                                // reasoning and text output. (The live
                                 // reasoning body additionally scrolls itself
                                 // via its own handle — see apply_reasoning.)
-                                panel.messages_scroll.scroll_to_bottom();
+                                panel.follow_stream(cx);
                                 cx.notify();
                             })
                             .ok();
@@ -628,6 +726,7 @@ impl AiPanel {
             reasoning_active: false,
             _task: task,
         });
+        self.rows_appended(1, cx);
     }
 
     /// Append buffered text deltas to the panel's streaming state.
@@ -808,6 +907,9 @@ impl AiPanel {
                 if !drew_anything && !panel.narration_retried {
                     panel.narration_retried = true;
                     panel.streaming = None;
+                    // The retried run gets a streaming row of its own in
+                    // place of this one.
+                    panel.streaming_row_removed(cx);
                     cx.notify();
                     panel.start_agent(cx);
                     return false;
@@ -819,6 +921,7 @@ impl AiPanel {
                 super::log::log_error(&err);
                 panel.error = Some(err);
                 panel.streaming = None;
+                panel.streaming_row_removed(cx);
                 cx.notify();
                 false
             }
@@ -846,6 +949,10 @@ impl AiPanel {
                 msg.steps = s.steps;
                 self.persist(&msg, cx);
                 self.messages.push(msg);
+                self.streaming_row_replaced(cx);
+            } else {
+                // Nothing to keep from the reply: its row leaves too.
+                self.streaming_row_removed(cx);
             }
             // The model narrated but never called a drawing tool - surface it
             // instead of silently ending, so the user knows nothing was drawn
@@ -938,76 +1045,55 @@ impl Render for AiPanel {
         // no in-panel bar anymore.
 
         // ---- messages ----
-        let mut messages = div().flex().flex_col().gap_3().px_4().py_4().w_full();
-        if self.messages.is_empty() && !streaming {
-            messages =
-                messages.child(div().text_sm().text_color(theme.muted_foreground).child(
-                    "描述你想画的内容，例如「画一个登录流程图」，AI 会直接把它画到画布上。",
-                ));
-        }
-        for (idx, msg) in self.messages.iter().enumerate() {
-            messages = messages.child(self.render_message(idx, msg, window, cx));
-        }
-        if let Some(s) = &self.streaming {
-            // A single agent step bubble that evolves as the stream progresses.
-            // The model's work is shown as an ordered sequence of steps —
-            // reasoning chunks and tool calls interleaved in the order they
-            // actually happened — so the "think → tool → think → tool → answer"
-            // loop reads like a person narrating their work.
-            let mut step = div().flex().flex_col().gap_1().w_full().px_1().py_1();
-
-            // While no content has arrived yet, show "🤖 思考中…" with a bot icon.
-            let has_content = !s.steps.is_empty() || !s.buffer.is_empty();
-            if !has_content {
-                step = step.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .gap_1()
-                        .items_center()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(
-                            div()
-                                .w(px(14.0))
-                                .h(px(14.0))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(gpui_component::Icon::new(IconName::Bot)),
-                        )
-                        .child(div().child("思考中…")),
-                );
-            }
-
-            // Render each step in order — reasoning, tool calls, and text are all
-            // individual, independently expandable steps (no grouping). This
-            // makes the "think → tool → think → tool" rhythm visible: each tool
-            // call is its own full-width step like a reasoning block, not folded
-            // into a compact chip row.
-            for (i, item) in s.steps.iter().enumerate() {
-                let is_last = i + 1 == s.steps.len();
-                let default_open = match item {
-                    super::client::AssistantStep::Reasoning { .. } => is_last && s.reasoning_active,
-                    super::client::AssistantStep::Text { .. } => {
-                        // Text steps are rendered inline by render_stream_step;
-                        // pass the streaming cursor flag via default_open.
-                        is_last && !s.buffer.is_empty()
-                    }
-                    _ => false,
-                };
-                step = step.child(self.render_stream_step(i, item, default_open, window, cx));
-            }
-
-            messages = messages.child(step);
-        }
-        let messages_area = div()
-            .id("ai-messages")
+        // gpui-component's transcript list. A virtual list: only the rows near
+        // the viewport are built, each on demand from the panel (whose entity
+        // is free again by the time the list lays rows out). The list follows
+        // its tail while the reader is at the bottom, leaves them in place
+        // once they scroll up, and there offers a jump back to the latest row.
+        let panel = cx.weak_entity();
+        let messages_area: AnyElement = if self.messages.is_empty() && !streaming {
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .child(
+                    Empty::new().header(
+                        EmptyHeader::new()
+                            .media(
+                                EmptyMedia::new()
+                                    .with_variant(EmptyMediaVariant::Icon)
+                                    .child(Icon::new(IconName::Bot)),
+                            )
+                            .title(EmptyTitle::new().child("描述你的想法，AI 来画"))
+                            .description(
+                                EmptyDescription::new()
+                                    .child("例如「画一个登录流程图」，AI 会直接把它画到画布上。"),
+                            ),
+                    ),
+                )
+                .into_any_element()
+        } else {
+            let scroller = self.scroller.clone();
+            MessageScroller::new("ai-messages", scroller, move |index, window, cx| {
+                panel
+                    .update(cx, |panel, cx| panel.render_row(index, window, cx))
+                    .unwrap_or_else(|_| div().into_any_element())
+            })
+            .with_jump_button_label("回到最新")
+            // The list carries its padding on its rows (a list that pads
+            // itself reports a scroll range short of its end), so the inset
+            // goes to the list style and the gap to every row but the last.
+            .with_list_style(
+                StyleRefinement::default()
+                    .px(px(TRANSCRIPT_INSET))
+                    .pt(px(TRANSCRIPT_INSET))
+                    .pb(px(TRANSCRIPT_INSET - TRANSCRIPT_GAP)),
+            )
+            .with_row_style(StyleRefinement::default().pb(px(TRANSCRIPT_GAP)))
             .flex_1()
             .min_w_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.messages_scroll)
-            .child(messages);
+            .into_any_element()
+        };
 
         // ---- error bar ----
         let error_bar = if let Some(err) = &self.error {
@@ -1801,6 +1887,76 @@ impl AiPanel {
                 )
                 .into_any_element(),
         }
+    }
+
+    /// Row `index` of the transcript: a stored message, or — past the last
+    /// one — the reply currently streaming in.
+    fn render_row(&self, index: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        match self.messages.get(index) {
+            Some(msg) => self
+                .render_message(index, msg, window, cx)
+                .into_any_element(),
+            None => self.render_streaming(window, cx).into_any_element(),
+        }
+    }
+
+    /// The transcript row for the reply in flight: a single agent step bubble
+    /// that evolves as the stream progresses. The model's work is shown as an
+    /// ordered sequence of steps — reasoning chunks and tool calls interleaved
+    /// in the order they actually happened — so the "think → tool → think →
+    /// tool → answer" loop reads like a person narrating their work.
+    fn render_streaming(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let theme = crate::theme::chrome(cx);
+        let Some(s) = &self.streaming else {
+            return div();
+        };
+        let mut step = div().flex().flex_col().gap_1().w_full().px_1().py_1();
+
+        // While no content has arrived yet, show a bot "思考中…" whose text
+        // shimmers (gpui-component's ShimmerText).
+        let has_content = !s.steps.is_empty() || !s.buffer.is_empty();
+        if !has_content {
+            step = step.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_1()
+                    .items_center()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(
+                        div()
+                            .w(px(14.0))
+                            .h(px(14.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(Icon::new(IconName::Bot)),
+                    )
+                    .child(ShimmerText::new("思考中…")),
+            );
+        }
+
+        // Render each step in order — reasoning, tool calls, and text are all
+        // individual, independently expandable steps (no grouping). This
+        // makes the "think → tool → think → tool" rhythm visible: each tool
+        // call is its own full-width step like a reasoning block, not folded
+        // into a compact chip row.
+        for (i, item) in s.steps.iter().enumerate() {
+            let is_last = i + 1 == s.steps.len();
+            let default_open = match item {
+                super::client::AssistantStep::Reasoning { .. } => is_last && s.reasoning_active,
+                super::client::AssistantStep::Text { .. } => {
+                    // Text steps are rendered inline by render_stream_step;
+                    // pass the streaming cursor flag via default_open.
+                    is_last && !s.buffer.is_empty()
+                }
+                _ => false,
+            };
+            step = step.child(self.render_stream_step(i, item, default_open, window, cx));
+        }
+
+        step
     }
 
     fn render_message(
