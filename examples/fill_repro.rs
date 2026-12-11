@@ -42,6 +42,21 @@
 //!   to within its bleed and wobble (about 4 world units), with the sidebar
 //!   closed and again with it open, which moves the canvas; and that both
 //!   washes are there, with texture. `app --show` is that app for a human.
+//! - `chat`: the conversation panel, as the app opens it — the real
+//!   `BoardView` on a throwaway home, the panel docked. Its transcript is
+//!   gpui-component's virtual list, which follows its latest row and keeps a
+//!   reader's place once they scroll up. Read back from the pixels, along the
+//!   app's own paths: that a new board's conversation is empty; that one
+//!   opened from the explorer shows its latest reply (the only tall code
+//!   block in it is in view); that wheeling up leaves it there and offers the
+//!   way back, and that the way back works; that a new conversation clears
+//!   it. Then a message goes through the real agent, to a stand-in for the
+//!   model's endpoint on a port of this machine's own: the transcript follows
+//!   the reply as it streams in, leaves a reader who has scrolled up in place
+//!   while the rest arrives, and holds the finished reply at its end.
+//!   `chat --break` puts the code block in the first reply instead, which
+//!   must fail the checks on the latest reply. `chat --show` is that panel,
+//!   with the conversation, for a human.
 //! - `bench`: CPU time `paint_path` spends per frame for a few synthetic path
 //!   counts/shapes; prints one line per case to stderr.
 //! - `board <file.boundless>`: the same for a real board — every element's
@@ -78,9 +93,11 @@ use boundless::scene::{
     Element, ElementKind, ElementStyle, FillStyle, Scene, SceneFile, WBounds, WPoint,
 };
 use gpui::{
-    div, point, prelude::*, px, rgb, size, AnyWindowHandle, App, Background, Bounds, Corners,
-    Entity, FillOptions, FillRule, IntoElement, Menu, Path, PathBuilder, PathStyle, Pixels, Point,
-    RenderImage, Size, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    div, point, prelude::*, px, rgb, size, AnyWindowHandle, App, AsyncApp, Background, Bounds,
+    Corners, Entity, FillOptions, FillRule, IntoElement, Keystroke, Menu, MouseButton,
+    MouseDownEvent, MouseUpEvent, Path, PathBuilder, PathStyle, Pixels, PlatformInput, Point,
+    RenderImage, ScrollDelta, ScrollEvent, Size, TitlebarOptions, Window, WindowBounds,
+    WindowOptions,
 };
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -100,6 +117,7 @@ enum Mode {
     Board,
     Wash,
     App,
+    Chat,
 }
 
 impl Mode {
@@ -111,6 +129,7 @@ impl Mode {
             Some("board") => Mode::Board,
             Some("wash") => Mode::Wash,
             Some("app") => Mode::App,
+            Some("chat") => Mode::Chat,
             Some(other) => {
                 eprintln!("unknown mode {other:?}; using plain");
                 Mode::Plain
@@ -122,7 +141,7 @@ impl Mode {
     fn window(&self) -> Size<Pixels> {
         let (width, height) = match self {
             Mode::Plain | Mode::Wash => (800.0, 600.0),
-            Mode::App => (1440.0, 900.0),
+            Mode::App | Mode::Chat => (1440.0, 900.0),
             Mode::Matrix | Mode::Bench => (1000.0, 700.0),
             // The app's window on this machine, so culling matches the app.
             Mode::Board => (BOARD_WINDOW.0, BOARD_WINDOW.1),
@@ -143,8 +162,7 @@ struct Options {
     break_one: bool,
 }
 
-const USAGE: &str =
-    "usage: fill_repro [plain|matrix|wash|app|bench|board <file.boundless>] [--show] [--break]";
+const USAGE: &str = "usage: fill_repro [plain|matrix|wash|app|chat|bench|board <file.boundless>] [--show] [--break]";
 
 fn parse_args() -> Result<Options, String> {
     let mut options = Options {
@@ -1781,6 +1799,946 @@ fn keep_app_frame(img: &image::RgbaImage, sidebar_open: bool) {
     }
 }
 
+// --- chat --------------------------------------------------------------------
+
+/// User/assistant pairs in the conversation `chat` loads: enough that the
+/// latest reply starts well past the first screen.
+const CHAT_PAIRS: usize = 30;
+
+/// Lines in the reply that carries the code block. Taller than anything else
+/// the conversation lays down — a user bubble is a few lines — so the block
+/// is the one slab a frame can show, and which reply is in view is a question
+/// of whether the slab is.
+const CHAT_BLOCK_LINES: usize = 16;
+
+/// Rows (logical px) a slab must span to be the code block rather than a long
+/// user bubble.
+const CHAT_SLAB_MIN: f32 = 200.0;
+
+/// Lines in the code block of the reply the stand-in streams, and the pause
+/// between its pieces: long enough, and slow enough, for the probe to watch
+/// the transcript follow it at the end, and then to wheel up and watch it keep
+/// a reader's place while the rest still arrives.
+const CHAT_STREAM_LINES: usize = 30;
+const CHAT_STREAM_PAUSE: u64 = 100;
+
+/// The board `chat` opens, by its workspace-relative name, and the
+/// conversation it loads into the panel.
+const CHAT_BOARD: &str = "probe.boundless";
+const CHAT_SESSION: &str = "probe-session";
+
+/// What the probe needs in the throwaway home before the app starts: the
+/// panel set to open docked (it opens compact by default), and a board of
+/// ours in the workspace. The conversation is written later, by `run_chat`,
+/// so the panel has an empty one to show first. Returns the board's path.
+fn chat_seed(home: &std::path::Path) -> PathBuf {
+    std::fs::write(
+        home.join("app.json"),
+        r#"{"chat_open":true,"chat_compact":false}"#,
+    )
+    .expect("app state");
+    let workspace = home.join("workspace");
+    std::fs::create_dir_all(&workspace).expect("workspace");
+    let board = workspace.join(CHAT_BOARD);
+    let scene = SceneFile::new(&Scene::new(), APP_CAMERA);
+    std::fs::write(&board, serde_json::to_vec_pretty(&scene).unwrap()).unwrap();
+    chat_endpoint();
+    board
+}
+
+/// The conversation, as the store keeps it: a header binding it to the board,
+/// then one message per line. `slab_in_first` puts the code block in the first
+/// reply instead of the latest — the panel then has to open on the first
+/// screen to show it.
+fn chat_conversation(slab_in_first: bool) -> String {
+    let block = (0..CHAT_BLOCK_LINES)
+        .map(|line| format!("let value_{line} = compute({line});"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut lines = format!(r#"{{"boundless-session":"{CHAT_BOARD}"}}"#) + "\n";
+    for i in 0..CHAT_PAIRS {
+        let n = i + 1;
+        lines.push_str(
+            &serde_json::json!({ "role": "user", "content": format!("画第 {n} 张示意图") })
+                .to_string(),
+        );
+        lines.push('\n');
+        let mut text = format!("第 {n} 张示意图已经画到画布上。");
+        if i == if slab_in_first { 0 } else { CHAT_PAIRS - 1 } {
+            text.push_str(&format!("\n\n```rust\n{block}\n```\n"));
+        }
+        let steps = [
+            serde_json::json!({ "kind": "reasoning", "text": format!("先想一下第 {n} 张的布局。") }),
+            serde_json::json!({
+                "kind": "tool", "name": "draw_rectangle",
+                "args": { "x": 10, "y": 20, "width": 120, "height": 80 },
+            }),
+            serde_json::json!({
+                "kind": "tool", "name": "draw_text",
+                "args": { "x": 30, "y": 60, "text": "标题" },
+            }),
+        ];
+        lines.push_str(
+            &serde_json::json!({ "role": "assistant", "content": text, "steps": steps })
+                .to_string(),
+        );
+        lines.push('\n');
+    }
+    lines
+}
+
+/// Puts the conversation into the store, where the explorer finds it.
+fn chat_write_conversation(slab_in_first: bool) {
+    let chat = boundless::ai::store::chat_dir();
+    std::fs::create_dir_all(&chat).expect("chat dir");
+    std::fs::write(
+        chat.join(format!("{CHAT_SESSION}.jsonl")),
+        chat_conversation(slab_in_first),
+    )
+    .expect("session");
+}
+
+/// How many requests the model stand-in has answered, and how many pieces of
+/// reply it has streamed: the probe waits on the first and tells growth by the
+/// second.
+static CHAT_ANSWERED: AtomicU8 = AtomicU8::new(0);
+static CHAT_CHUNKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Requests the stand-in is to answer: its first answer ends in a tool call,
+/// which the agent runs before asking again; its second is the reply.
+const CHAT_REQUESTS: u8 = 2;
+
+/// A stand-in for the model's endpoint, on a port of this machine's own, so
+/// that the probe can send a message through the real agent. It answers each
+/// request with the same stream: a pause, a little reasoning, then a reply
+/// whose code block grows a line at a time. The panel reads its settings from
+/// the environment, which this sets.
+fn chat_endpoint() {
+    use std::io::Read;
+    let listener =
+        std::net::TcpListener::bind("127.0.0.1:0").expect("a local port for the model stand-in");
+    let port = listener.local_addr().unwrap().port();
+    std::env::set_var("OPENAI_BASE_URL", format!("http://127.0.0.1:{port}/v1"));
+    std::env::set_var("OPENAI_API_KEY", "probe");
+    std::env::set_var("BOUNDLESS_MODEL", "probe-model");
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut stream = stream;
+            // The request: its headers, then as many bytes of body as they name.
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut whole = None;
+            while whole.is_none() {
+                let Ok(n) = stream.read(&mut chunk) else {
+                    break;
+                };
+                if n == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..n]);
+                whole = request.windows(4).position(|w| w == b"\r\n\r\n").map(|at| {
+                    let text = String::from_utf8_lossy(&request[..at]).to_ascii_lowercase();
+                    let body = text
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .and_then(|n| n.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    at + 4 + body
+                });
+            }
+            if let Some(len) = whole {
+                while request.len() < len {
+                    let Ok(n) = stream.read(&mut chunk) else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&chunk[..n]);
+                }
+                let answered = CHAT_ANSWERED.load(Ordering::SeqCst);
+                chat_answer(&mut stream, answered == 0);
+                CHAT_ANSWERED.store(answered + 1, Ordering::SeqCst);
+            }
+        }
+    });
+}
+
+/// One answer, in the form the client library reads. With `tool_call` it
+/// ends in a call of the agent's read-only canvas tool — a step of its own in
+/// the panel, and a turn the agent takes before asking again. Otherwise it is
+/// the reply: a line of text, then a code block that grows a line at a time.
+fn chat_answer(stream: &mut std::net::TcpStream, tool_call: bool) {
+    use std::io::Write;
+    let chunk = |delta: serde_json::Value, finish: Option<&str>| {
+        serde_json::json!({
+            "id": "chatcmpl-probe", "model": "probe-model",
+            "choices": [{ "index": 0, "delta": delta, "finish_reason": finish }],
+        })
+        .to_string()
+    };
+    let mut data = Vec::new();
+    for text in ["先想一下", "这张图的", "布局。"] {
+        data.push(chunk(
+            serde_json::json!({ "reasoning_content": text }),
+            None,
+        ));
+    }
+    if tool_call {
+        data.push(chunk(
+            serde_json::json!({ "tool_calls": [{
+                "index": 0, "id": "call_probe_1", "type": "function",
+                "function": { "name": "list_elements", "arguments": "" },
+            }]}),
+            None,
+        ));
+        data.push(chunk(
+            serde_json::json!({ "tool_calls": [{
+                "index": 0, "function": { "arguments": "{}" },
+            }]}),
+            None,
+        ));
+        data.push(chunk(serde_json::json!({}), Some("tool_calls")));
+    } else {
+        data.push(chunk(
+            serde_json::json!({ "content": "第 31 张示意图已经画到画布上。" }),
+            None,
+        ));
+        data.push(chunk(
+            serde_json::json!({ "content": "\n\n```rust\n" }),
+            None,
+        ));
+        for line in 0..CHAT_STREAM_LINES {
+            data.push(chunk(
+                serde_json::json!({ "content": format!("let value_{line} = compute({line});\n") }),
+                None,
+            ));
+        }
+        data.push(chunk(serde_json::json!({}), Some("stop")));
+    }
+    let _ = stream.write_all(
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
+    );
+    // A pause first, while the panel has nothing to show yet.
+    for (i, data) in data.iter().enumerate() {
+        std::thread::sleep(Duration::from_millis(if i == 0 {
+            600
+        } else {
+            CHAT_STREAM_PAUSE
+        }));
+        if stream
+            .write_all(format!("data: {data}\n\n").as_bytes())
+            .is_err()
+        {
+            return;
+        }
+        let _ = stream.flush();
+        CHAT_CHUNKS.fetch_add(1, Ordering::SeqCst);
+    }
+    let _ = stream.write_all(b"data: [DONE]\n\n");
+}
+
+/// A theme colour as the probe reads pixels.
+fn rgb8(c: gpui::Hsla) -> [i32; 3] {
+    let c = gpui::Rgba::from(c);
+    [
+        (c.r * 255.0).round() as i32,
+        (c.g * 255.0).round() as i32,
+        (c.b * 255.0).round() as i32,
+    ]
+}
+
+/// Where the docked panel's transcript is in a read-back frame, in device
+/// pixels.
+struct ChatStrip {
+    x0: i32,
+    x1: i32,
+    /// Below the panel's header, and below where the app's notices appear
+    /// over it: a notice is a slab of its own.
+    y0: i32,
+    /// Above the input box.
+    y1: i32,
+    /// Device pixels per logical pixel.
+    scale: f32,
+}
+
+impl ChatStrip {
+    fn new(img: &image::RgbaImage, scale: f32) -> Self {
+        let width = (boundless::ai::panel::DEFAULT_WIDTH * scale).round() as i32;
+        Self {
+            x0: img.width() as i32 - width,
+            x1: img.width() as i32,
+            y0: (110.0 * scale).round() as i32,
+            y1: img.height() as i32 - (132.0 * scale).round() as i32,
+            scale,
+        }
+    }
+
+    fn px(&self, logical: f32) -> i32 {
+        (logical * self.scale).round() as i32
+    }
+
+    /// The panel's own background: what its left inset shows, row after row.
+    fn background(&self, img: &image::RgbaImage) -> [i32; 3] {
+        let mut seen: std::collections::HashMap<[i32; 3], usize> = Default::default();
+        for y in self.y0..self.y1 {
+            if let Some(c) = pixel(img, self.x0 + self.px(6.0), y) {
+                *seen.entry(c).or_default() += 1;
+            }
+        }
+        seen.into_iter()
+            .max_by_key(|(_, n)| *n)
+            .map_or([0; 3], |(c, _)| c)
+    }
+
+    /// The tallest slab on screen — rows on which one colour other than
+    /// `background` covers half the transcript's width — and the row it ends
+    /// on.
+    fn slab(&self, img: &image::RgbaImage, background: [i32; 3]) -> (usize, Option<i32>) {
+        let (left, right) = (self.x0 + self.px(20.0), self.x1 - self.px(20.0));
+        let half = (right - left) as usize / 2;
+        let (mut best, mut run, mut end, mut bottom) = (0usize, 0usize, 0, None);
+        for y in self.y0..self.y1 {
+            let mut counts: std::collections::HashMap<[i32; 3], usize> = Default::default();
+            for x in left..right {
+                if let Some(c) = pixel(img, x, y).filter(|c| *c != background) {
+                    *counts.entry(c).or_default() += 1;
+                }
+            }
+            run = if counts.values().any(|&n| n >= half) {
+                end = y;
+                run + 1
+            } else {
+                0
+            };
+            if run > best {
+                best = run;
+                bottom = Some(end);
+            }
+        }
+        (best, bottom)
+    }
+
+    /// Pixels in a box, logical px from the transcript's top-left corner, that
+    /// stand out from `background`: text and icons, not a panel's faint tint.
+    fn ink(
+        &self,
+        img: &image::RgbaImage,
+        background: [i32; 3],
+        x: std::ops::Range<f32>,
+        y: std::ops::Range<f32>,
+    ) -> usize {
+        let mut n = 0;
+        for row in self.y0 + self.px(y.start)..self.y0 + self.px(y.end) {
+            for col in self.x0 + self.px(x.start)..self.x0 + self.px(x.end) {
+                if pixel(img, col, row).is_some_and(|c| distance(c, background) > 40) {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    /// Pixels in a box (as for `ink`) that are dark: text a person typed,
+    /// where the input's placeholder is only grey.
+    fn dark(&self, img: &image::RgbaImage, y: std::ops::Range<f32>) -> usize {
+        let mut n = 0;
+        for row in self.y0 + self.px(y.start)..self.y0 + self.px(y.end) {
+            for col in self.x0 + self.px(20.0)..self.x0 + self.px(340.0) {
+                if pixel(img, col, row).is_some_and(|c| c.iter().all(|v| *v < 110)) {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    /// The way back to the latest reply, if it is on screen: the round,
+    /// bordered button that gpui-component's transcript list centres at its
+    /// bottom. The ring is the theme's border colour, so that is what the
+    /// probe looks for; it returns the ring's centre, in device pixels.
+    fn jump_button(&self, img: &image::RgbaImage, border: [i32; 3]) -> Option<(i32, i32)> {
+        let centre = (self.x0 + self.x1) / 2;
+        let (x0, x1) = (centre - self.px(40.0), centre + self.px(40.0));
+        let (y0, y1) = (self.y1 - self.px(50.0), self.y1);
+        let ring: Vec<(i32, i32)> = (y0..y1)
+            .flat_map(|y| (x0..x1).map(move |x| (x, y)))
+            .filter(|&(x, y)| pixel(img, x, y).is_some_and(|c| distance(c, border) <= 8))
+            .collect();
+        // A disc's worth of ring, no bigger than a button.
+        if ring.len() < 30 {
+            return None;
+        }
+        let (xs, ys): (Vec<i32>, Vec<i32>) = ring.iter().copied().unzip();
+        let (w, h) = (
+            xs.iter().max()? - xs.iter().min()?,
+            ys.iter().max()? - ys.iter().min()?,
+        );
+        let (small, large) = (self.px(14.0), self.px(40.0));
+        if !(small..=large).contains(&w) || !(small..=large).contains(&h) {
+            return None;
+        }
+        Some((
+            (xs.iter().min()? + xs.iter().max()?) / 2,
+            (ys.iter().min()? + ys.iter().max()?) / 2,
+        ))
+    }
+}
+
+/// A frame of the panel, to judge: the frame and what the probe has read from
+/// it so far.
+struct ChatFrame {
+    img: image::RgbaImage,
+    /// Rows in the tallest slab on screen.
+    slab: usize,
+    /// The last of those rows.
+    bottom: Option<i32>,
+}
+
+impl ChatFrame {
+    fn read(img: image::RgbaImage, strip: &ChatStrip, background: [i32; 3]) -> Self {
+        let (slab, bottom) = strip.slab(&img, background);
+        Self { img, slab, bottom }
+    }
+}
+
+/// The probe's hold on the app. The panel acts on events — the input's Enter,
+/// a click on the way back — and the app delivers those when an update ends,
+/// so every step below goes into the app on its own and comes straight back
+/// out. Driving the whole probe from inside one update would hold them all
+/// back until it was over.
+struct ChatProbe<'a> {
+    window: AnyWindowHandle,
+    cx: &'a mut AsyncApp,
+}
+
+impl ChatProbe<'_> {
+    /// One step inside the window. What the app queued during it is delivered
+    /// before this returns.
+    async fn step<R>(&mut self, step: impl FnOnce(&mut Window, &mut App) -> R) -> Option<R> {
+        self.window
+            .update(self.cx, |_, window, cx| step(window, cx))
+            .ok()
+    }
+
+    /// Draws frames for `ms` — a hidden window gets none from the platform —
+    /// and hands back the last one.
+    async fn frames(&mut self, ms: u64) -> Option<image::RgbaImage> {
+        let until = Instant::now() + Duration::from_millis(ms);
+        let mut last = None;
+        while Instant::now() < until {
+            last = self.step(|window, cx| draw(window, cx)).await.flatten();
+            self.cx
+                .background_executor()
+                .timer(Duration::from_millis(10))
+                .await;
+        }
+        last
+    }
+
+    async fn frame(
+        &mut self,
+        strip: &ChatStrip,
+        background: [i32; 3],
+        ms: u64,
+    ) -> Option<ChatFrame> {
+        self.frames(ms)
+            .await
+            .map(|img| ChatFrame::read(img, strip, background))
+    }
+
+    /// Where a device pixel of the frame is on the window.
+    fn at(&self, strip: &ChatStrip, x: i32, y: i32) -> Point<Pixels> {
+        point(px(x as f32 / strip.scale), px(y as f32 / strip.scale))
+    }
+
+    /// Presses and releases the left mouse button at `at`, drawing frames
+    /// around both, as the platform would between them.
+    async fn click(&mut self, at: Point<Pixels>) {
+        for down in [true, false] {
+            self.step(|window, cx| {
+                window.dispatch_event(
+                    if down {
+                        PlatformInput::MouseDown(MouseDownEvent {
+                            button: MouseButton::Left,
+                            position: at,
+                            ..Default::default()
+                        })
+                    } else {
+                        PlatformInput::MouseUp(MouseUpEvent {
+                            button: MouseButton::Left,
+                            position: at,
+                            ..Default::default()
+                        })
+                    },
+                    cx,
+                )
+            })
+            .await;
+            self.frames(60).await;
+        }
+    }
+
+    /// Wheels by `dy` logical pixels over the transcript.
+    async fn wheel(&mut self, strip: &ChatStrip, dy: f32) {
+        let over = self.at(
+            strip,
+            strip.x0 + strip.px(180.0),
+            strip.y0 + strip.px(200.0),
+        );
+        self.step(|window, cx| {
+            window.dispatch_event(
+                PlatformInput::Scroll(ScrollEvent {
+                    position: over,
+                    delta: ScrollDelta::Pixels(point(px(0.0), px(dy))),
+                    ..Default::default()
+                }),
+                cx,
+            )
+        })
+        .await;
+    }
+
+    /// Presses a key.
+    async fn key(&mut self, keystroke: Keystroke) {
+        self.step(|window, cx| window.dispatch_keystroke(keystroke, cx))
+            .await;
+    }
+}
+
+/// With `FILL_REPRO_DUMP` set, keeps a frame under that path, `-<stage>` in
+/// its stem.
+fn keep_chat_frame(img: &image::RgbaImage, stage: &str) {
+    let Some(dump) = std::env::var_os("FILL_REPRO_DUMP") else {
+        return;
+    };
+    let mut path = PathBuf::from(dump);
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_os_string())
+        .unwrap_or_default();
+    path.set_file_name(format!("{}-{stage}.png", stem.to_string_lossy()));
+    if let Err(e) = img.save(&path) {
+        eprintln!("cannot keep the frame at {}: {e}", path.display());
+    }
+}
+
+/// With `FILL_REPRO_DUMP` set, keeps a `factor`-times enlargement of a piece
+/// of the frame, for looking at something small.
+fn keep_chat_zoom(
+    img: &image::RgbaImage,
+    stage: &str,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    factor: u32,
+) {
+    if std::env::var_os("FILL_REPRO_DUMP").is_none() {
+        return;
+    }
+    let mut zoom = image::RgbaImage::new(w * factor, h * factor);
+    for (row, col) in (0..h * factor).flat_map(|row| (0..w * factor).map(move |col| (row, col))) {
+        zoom.put_pixel(col, row, *img.get_pixel(x + col / factor, y + row / factor));
+    }
+    keep_chat_frame(&zoom, stage);
+}
+
+/// The share of pixels that two frames agree on in the transcript — scrollbar
+/// aside, and below where the app's notices come and go over the panel's top:
+/// the reader is in the same place when the frames agree.
+fn chat_same_view(a: &image::RgbaImage, b: &image::RgbaImage, strip: &ChatStrip) -> f32 {
+    let (mut same, mut total) = (0usize, 0usize);
+    for y in strip.y0 + strip.px(60.0)..strip.y1 {
+        for x in strip.x0 + strip.px(8.0)..strip.x1 - strip.px(16.0) {
+            total += 1;
+            same += usize::from(pixel(a, x, y) == pixel(b, x, y));
+        }
+    }
+    same as f32 / total.max(1) as f32
+}
+
+/// Where two frames of the transcript differ: how many pixels, and the box
+/// they lie in. For looking at a frame pair that was meant to agree.
+fn chat_diff(a: &image::RgbaImage, b: &image::RgbaImage, strip: &ChatStrip) -> String {
+    let (mut n, mut x0, mut y0, mut x1, mut y1) = (0usize, i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+    for y in strip.y0..strip.y1 {
+        for x in strip.x0..strip.x1 {
+            if pixel(a, x, y) != pixel(b, x, y) {
+                n += 1;
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x);
+                y1 = y1.max(y);
+            }
+        }
+    }
+    if n == 0 {
+        return "nowhere".into();
+    }
+    // Row bands with differences, to tell one moved block from a spread.
+    let mut bands = Vec::new();
+    let mut rows: Vec<i32> = (strip.y0..strip.y1)
+        .filter(|&y| (strip.x0..strip.x1).any(|x| pixel(a, x, y) != pixel(b, x, y)))
+        .collect();
+    while !rows.is_empty() {
+        let start = rows[0];
+        let end = rows
+            .iter()
+            .take_while(|&&y| y <= start + 3)
+            .last()
+            .copied()
+            .unwrap_or(start);
+        rows.retain(|&y| y > end);
+        bands.push(format!("{start}..{end}"));
+    }
+    format!("{n} pixels in x {x0}..{x1}, rows {}", bands.join(", "))
+}
+
+/// Opens a board in the real `BoardView` and judges its conversation panel
+/// from the pixels, along the paths the app offers: a new board's empty
+/// conversation, a conversation opened from the explorer, the reader wheeling
+/// back through it, the way back to the latest reply, a new conversation after
+/// that, and a message sent through the real agent and answered by the
+/// stand-in.
+async fn run_chat(
+    board: Entity<BoardView>,
+    board_path: PathBuf,
+    slab_in_first: bool,
+    window: AnyWindowHandle,
+    cx: &mut AsyncApp,
+) -> u8 {
+    let mut report = Report {
+        passed: 0,
+        failed: 0,
+        mute: false,
+    };
+    let mut probe = ChatProbe { window, cx };
+    let scale = probe
+        .step(|window, _| window.scale_factor())
+        .await
+        .unwrap_or(1.0);
+    let border = probe
+        .step(|_, cx| rgb8(boundless::theme::chrome(cx).border))
+        .await
+        .unwrap_or([0; 3]);
+    let min = (CHAT_SLAB_MIN * scale) as usize;
+
+    // A new board has no conversation yet.
+    let (path, board_for_open) = (board_path.to_path_buf(), board.clone());
+    probe
+        .step(|window, cx| board_for_open.update(cx, |view, cx| view.open_board(path, window, cx)))
+        .await;
+    let Some(first) = probe.frames(1200).await else {
+        eprintln!("FAIL read-back: no frame to judge");
+        return 1;
+    };
+    let strip = ChatStrip::new(&first, scale);
+    let background = strip.background(&first);
+    let empty = ChatFrame::read(first, &strip, background);
+    // The empty state sits in the transcript's middle, where the old one-line
+    // hint — at the top — left nothing.
+    let mid = strip.ink(&empty.img, background, 20.0..340.0, 280.0..430.0);
+    report.check(
+        "a new conversation says so, in its own middle",
+        mid >= 150 && empty.slab < min,
+        format!("{mid} ink pixels in the middle"),
+    );
+    keep_chat_frame(&empty.img, "empty");
+
+    // The explorer's way into a stored conversation.
+    chat_write_conversation(slab_in_first);
+    let board_for_session = board.clone();
+    probe
+        .step(|window, cx| {
+            board_for_session.update(cx, |view, cx| {
+                view.open_session(CHAT_BOARD.into(), CHAT_SESSION.into(), window, cx)
+            })
+        })
+        .await;
+    let Some(tail) = probe.frame(&strip, background, 1200).await else {
+        eprintln!("FAIL read-back: no frame with the conversation");
+        return 1;
+    };
+    report.check(
+        "a conversation opens on its latest reply",
+        tail.slab >= min,
+        format!("code block spans {} rows, want at least {min}", tail.slab),
+    );
+    keep_chat_frame(&tail.img, "tail");
+
+    // Wheel up, as a reader going back through the conversation would.
+    probe.wheel(&strip, 600.0).await;
+    let Some(scrolled) = probe.frame(&strip, background, 500).await else {
+        eprintln!("FAIL read-back: no frame after wheeling");
+        return 1;
+    };
+    report.check(
+        "wheeling up leaves the latest reply",
+        scrolled.slab < min,
+        format!("code block spans {} rows, want under {min}", scrolled.slab),
+    );
+    let button = strip.jump_button(&scrolled.img, border);
+    report.check(
+        "…and offers the way back",
+        button.is_some(),
+        format!(
+            "border-coloured ring at the bottom middle: {}",
+            button.map_or_else(|| "none".into(), |(x, y)| format!("centred at ({x}, {y})"))
+        ),
+    );
+    keep_chat_frame(&scrolled.img, "up");
+    if let Some((x, y)) = button {
+        keep_chat_zoom(
+            &scrolled.img,
+            "button",
+            (x - 30) as u32,
+            (y - 30) as u32,
+            60,
+            60,
+            8,
+        );
+        // Click the way back.
+        probe.click(probe.at(&strip, x, y)).await;
+    }
+    let back = probe.frame(&strip, background, 500).await;
+    report.check(
+        "the way back returns to the latest reply",
+        back.as_ref().is_some_and(|f| f.slab >= min),
+        back.as_ref()
+            .map_or("no click: no button found".into(), |f| {
+                format!("code block spans {} rows, want at least {min}", f.slab)
+            }),
+    );
+    if let Some(f) = &back {
+        keep_chat_frame(&f.img, "back");
+    }
+
+    // The explorer's "new conversation" on the same board.
+    let board_for_new = board.clone();
+    probe
+        .step(|window, cx| {
+            board_for_new.update(cx, |view, cx| {
+                view.new_session_for(CHAT_BOARD.into(), window, cx)
+            })
+        })
+        .await;
+    let Some(fresh) = probe.frame(&strip, background, 1200).await else {
+        eprintln!("FAIL read-back: no frame with the new conversation");
+        return 1;
+    };
+    let mid = strip.ink(&fresh.img, background, 20.0..340.0, 280.0..430.0);
+    report.check(
+        "a new conversation clears the transcript",
+        fresh.slab < min && mid >= 150,
+        format!(
+            "code block spans {} rows, {mid} ink pixels in the middle",
+            fresh.slab
+        ),
+    );
+    keep_chat_frame(&fresh.img, "fresh");
+
+    // Back into the stored conversation, to send a message through the real
+    // agent: the list has to take the rows as they come, under a reader at
+    // the end and under one who has scrolled up.
+    let board_for_again = board.clone();
+    probe
+        .step(|window, cx| {
+            board_for_again.update(cx, |view, cx| {
+                view.open_session(CHAT_BOARD.into(), CHAT_SESSION.into(), window, cx)
+            })
+        })
+        .await;
+    let Some(again) = probe.frame(&strip, background, 1200).await else {
+        eprintln!("FAIL read-back: no frame with the conversation again");
+        return 1;
+    };
+    if again.slab < min {
+        eprintln!("FAIL the conversation did not come back: no code block in view");
+        return 1;
+    }
+
+    // Write to the input and send it.
+    probe
+        .click(probe.at(
+            &strip,
+            strip.x0 + strip.px(180.0),
+            strip.y1 + strip.px(40.0),
+        ))
+        .await;
+    for ch in "画一个登录流程图".chars() {
+        probe
+            .key(Keystroke {
+                key: String::new(),
+                key_char: Some(ch.to_string()),
+                ..Default::default()
+            })
+            .await;
+    }
+    let typed = probe
+        .frames(200)
+        .await
+        .map(|img| strip.dark(&img, 675.0..715.0))
+        .unwrap_or(0);
+    report.check(
+        "the input takes a message",
+        typed >= 150,
+        format!("{typed} dark pixels in it"),
+    );
+    probe
+        .key(Keystroke {
+            key: "enter".into(),
+            ..Default::default()
+        })
+        .await;
+    if let Some(img) = probe.frames(250).await {
+        keep_chat_frame(&img, "thinking");
+    }
+    // The agent reaching the endpoint is the message having been sent.
+    let until = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < until && CHAT_ANSWERED.load(Ordering::SeqCst) == 0 {
+        probe.frames(100).await;
+    }
+    let left = probe
+        .frames(100)
+        .await
+        .map(|img| strip.dark(&img, 675.0..715.0))
+        .unwrap_or(usize::MAX);
+    report.check(
+        "a message is sent, and leaves the input",
+        CHAT_ANSWERED.load(Ordering::SeqCst) >= 1 && left < 60,
+        format!(
+            "{} answers from the stand-in, {left} dark pixels left in the input",
+            CHAT_ANSWERED.load(Ordering::SeqCst)
+        ),
+    );
+
+    // The reply streams in with its code block growing a line at a time, in
+    // the stand-in's second answer: watch the transcript move under a reader
+    // at the end while six or more lines of it arrive.
+    let mut pair = None;
+    while Instant::now() < until {
+        if CHAT_ANSWERED.load(Ordering::SeqCst) == 0 {
+            probe.frames(100).await;
+            continue;
+        }
+        let first = probe.frame(&strip, background, 100).await;
+        let sent = CHAT_CHUNKS.load(Ordering::SeqCst);
+        let second = probe.frame(&strip, background, 600).await;
+        let grew = CHAT_CHUNKS.load(Ordering::SeqCst) > sent + 5;
+        if let (Some(first), Some(second)) = (first, second) {
+            pair = Some((first, second, grew));
+            if grew {
+                break;
+            }
+        }
+    }
+    let moved = pair
+        .as_ref()
+        .map(|(first, second, _)| chat_same_view(&first.img, &second.img, &strip));
+    report.check(
+        "the transcript follows a reply as it streams in",
+        pair.as_ref().is_some_and(|(_, _, grew)| *grew) && moved.is_some_and(|same| same < 0.999),
+        format!(
+            "two frames while it streamed agree on {} of the transcript",
+            moved.map_or_else(
+                || "nothing (no growth seen)".into(),
+                |same| { format!("{:.2}%", same * 100.0) }
+            )
+        ),
+    );
+    if let Some((_, second, _)) = &pair {
+        keep_chat_frame(&second.img, "streaming");
+    }
+
+    // Wheel up while the reply is still growing, and give it time to.
+    probe.wheel(&strip, 600.0).await;
+    let held = probe.frame(&strip, background, 400).await;
+    let sent = CHAT_CHUNKS.load(Ordering::SeqCst);
+    let later = probe.frame(&strip, background, 800).await;
+    let grew = CHAT_CHUNKS.load(Ordering::SeqCst) > sent;
+    // The reply is well past its first lines by now, so part of it is still
+    // in view from 600 px up: whether the reader is away from the end is for
+    // the way back to say, not for the code block.
+    let (same, button) = match (&held, &later) {
+        (Some(held), Some(later)) => (
+            chat_same_view(&held.img, &later.img, &strip),
+            strip.jump_button(&later.img, border),
+        ),
+        _ => (0.0, None),
+    };
+    report.check(
+        "…and leaves a reader who has scrolled up in place",
+        grew && same >= 0.999 && button.is_some(),
+        format!(
+            "frames a moment apart while it grew agree on {:.2}% of the transcript; the way back is {}",
+            same * 100.0,
+            if button.is_some() {
+                "on screen"
+            } else {
+                "missing"
+            }
+        ),
+    );
+    if let (Some(held), Some(later)) = (&held, &later) {
+        keep_chat_frame(&held.img, "streamed-held");
+        keep_chat_frame(&later.img, "streamed-up");
+        if same < 0.999 {
+            eprintln!(
+                "chat probe: where the two frames differ: {}",
+                chat_diff(&held.img, &later.img, &strip)
+            );
+        }
+    }
+
+    // Wait for the reply to finish, then go back to the end.
+    let until = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < until && CHAT_ANSWERED.load(Ordering::SeqCst) < CHAT_REQUESTS {
+        probe.frames(100).await;
+    }
+    let settled = probe.frame(&strip, background, 600).await;
+    let button = settled
+        .as_ref()
+        .and_then(|f| strip.jump_button(&f.img, border));
+    report.check(
+        "the way back is still there once the reply has finished",
+        button.is_some(),
+        format!(
+            "{} answers from the stand-in; border-coloured ring at the bottom middle: {}",
+            CHAT_ANSWERED.load(Ordering::SeqCst),
+            button.map_or_else(|| "none".into(), |(x, y)| format!("centred at ({x}, {y})"))
+        ),
+    );
+    let mut finished = None;
+    if let Some((x, y)) = button {
+        probe.click(probe.at(&strip, x, y)).await;
+        finished = probe.frame(&strip, background, 500).await;
+    }
+    // The reply's code block ends a transcript inset above the input, as the
+    // last row of a transcript does: a row left over from the stream would
+    // hold it higher.
+    let inset = strip.px(16.0);
+    let gap = finished
+        .as_ref()
+        .and_then(|f| f.bottom)
+        .map(|bottom| strip.y1 - bottom);
+    report.check(
+        "the finished reply is in the transcript, at its end",
+        finished.as_ref().is_some_and(|f| f.slab >= min)
+            && gap.is_some_and(|gap| (gap - inset).abs() <= 3),
+        format!(
+            "code block spans {} rows and ends {} rows above the input, want about {inset}",
+            finished.as_ref().map_or(0, |f| f.slab),
+            gap.unwrap_or(-1)
+        ),
+    );
+    if let Some(f) = &finished {
+        keep_chat_frame(&f.img, "finished");
+    }
+
+    u8::from(report.failed > 0)
+}
+
 // --- app ---------------------------------------------------------------------
 
 static EXIT: AtomicU8 = AtomicU8::new(0);
@@ -1826,7 +2784,7 @@ impl gpui::Render for FillRepro {
                     }
                     Mode::Wash => wash_frame(&wash, window),
                     // Its window's root view is the board, not this view.
-                    Mode::App => unreachable!("no FillRepro view in app mode"),
+                    Mode::App | Mode::Chat => unreachable!("no FillRepro view in app mode"),
                     Mode::Matrix => paint_matrix(window, break_one),
                     Mode::Plain => {
                         *canvas.borrow_mut() = Some(bounds);
@@ -1869,7 +2827,7 @@ fn run(
         match mode {
             Mode::Plain | Mode::Matrix => break,
             Mode::Wash => unreachable!("run_wash drives the wash probe"),
-            Mode::App => unreachable!("run_app drives the real board"),
+            Mode::App | Mode::Chat => unreachable!("the real board has its own drivers"),
             Mode::Bench | Mode::Board => {
                 if bench.borrow().finished {
                     eprintln!("bench done");
@@ -1941,13 +2899,21 @@ fn main() {
     }
     let (mode, show) = (options.mode, options.show);
     // The real board gets a home of its own, never the user's.
-    let app_board = matches!(mode, Mode::App).then(|| app_board(&sandbox_app()));
+    let (app_board, slab_in_first) = match mode {
+        Mode::App => (Some(app_board(&sandbox_app())), false),
+        Mode::Chat => (Some(chat_seed(&sandbox_app())), options.break_one),
+        _ => (None, false),
+    };
+    if mode == Mode::Chat && show {
+        chat_write_conversation(false);
+    }
+    let real_app = matches!(mode, Mode::App | Mode::Chat);
     // The 0.7+ gpui ecosystem dropped `Application::new()`; desktop apps boot
     // through the platform crate's factory (same entry point as src/main.rs).
     gpui_platform::application()
         .with_assets(gpui_kit_assets::Assets)
         .run(move |cx: &mut App| {
-            if app_board.is_some() {
+            if real_app {
                 app_init(cx);
             }
             let bounds = Bounds::centered(None, mode.window(), cx);
@@ -1967,9 +2933,7 @@ fn main() {
             let the_board: Rc<RefCell<Option<Entity<BoardView>>>> = Rc::default();
             // gpui-pre 0.3.16 opens the window on a later turn of the event
             // loop; the probe carries on once it exists.
-            let open: Pin<Box<dyn Future<Output = anyhow::Result<AnyWindowHandle>>>> = if app_board
-                .is_some()
-            {
+            let open: Pin<Box<dyn Future<Output = anyhow::Result<AnyWindowHandle>>>> = if real_app {
                 let slot = the_board.clone();
                 let file = app_board.clone();
                 let open = cx.open_window(
@@ -1984,9 +2948,9 @@ fn main() {
                     move |window, cx| {
                         let board = cx.new(|cx| BoardView::new(window, cx));
                         *slot.borrow_mut() = Some(board.clone());
-                        if show {
-                            // Shown for a human: on our board, not an empty one.
-                            board.update(cx, |view, cx| view.open_board(file.unwrap(), window, cx));
+                        // Shown for a human: on our board, not an empty one.
+                        if let Some(file) = file.filter(|_| show) {
+                            board.update(cx, |view, cx| view.open_board(file, window, cx));
                         }
                         let view: gpui::AnyView = board.into();
                         cx.new(|cx| gpui_component::Root::new(view, window, cx))
@@ -2045,7 +3009,21 @@ fn main() {
                         break;
                     }
                 }
-                let code = if ready {
+                // The chat probe goes into the app step by step and waits in
+                // between; the others judge one window's worth at a time.
+                let code = if !ready {
+                    eprintln!("fill probe ({mode:?}): the hidden window never took its size");
+                    3
+                } else if mode == Mode::Chat {
+                    run_chat(
+                        the_board.borrow().as_ref().unwrap().clone(),
+                        app_board.as_deref().unwrap().to_path_buf(),
+                        slab_in_first,
+                        window,
+                        cx,
+                    )
+                    .await
+                } else {
                     cx.update(|cx| {
                         window
                             .update(cx, |_, window, cx| match mode {
@@ -2060,9 +3038,6 @@ fn main() {
                             })
                             .unwrap()
                     })
-                } else {
-                    eprintln!("fill probe ({mode:?}): the hidden window never took its size");
-                    3
                 };
                 cx.update(|cx| finish(code, cx));
             })
