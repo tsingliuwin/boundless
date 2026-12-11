@@ -87,7 +87,7 @@ fn main() {
     boundless::platform::install_crash_logger();
 
     gpui_platform::application()
-        .with_assets(gpui_kit_assets::Assets)
+        .with_assets(boundless::icons::KitAssets)
         .run(|cx: &mut App| {
             // Initialize the gpui-component theme and global state. Must be called
             // early so Input/Button/etc. have their styling ready before the first

@@ -2911,7 +2911,7 @@ fn main() {
     // The 0.7+ gpui ecosystem dropped `Application::new()`; desktop apps boot
     // through the platform crate's factory (same entry point as src/main.rs).
     gpui_platform::application()
-        .with_assets(gpui_kit_assets::Assets)
+        .with_assets(boundless::icons::KitAssets)
         .run(move |cx: &mut App| {
             if real_app {
                 app_init(cx);

@@ -3607,7 +3607,6 @@ impl BoardView {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let theme = crate::theme::chrome(cx);
-        use crate::icons as ic;
         let mut out = Vec::new();
         let indent = px(6.0 + 14.0 * depth as f32);
         let renaming_rel = self.renaming.as_ref().map(|r| r.rel.clone());
@@ -3657,7 +3656,7 @@ impl BoardView {
                             .unwrap_or_default();
                         this.start_renaming(rel_ren.clone(), true, current, window, cx);
                     }))
-                    .child(ic::pencil(icon_color(false, cx)));
+                    .child(Icon::new(gpui_kit_assets::IconName::Pencil));
                 let renaming_this = renaming_rel.as_deref() == Some(rel.as_str());
                 let hovered_this =
                     self.explorer_hover.as_deref() == Some(rel.as_str()) && !renaming_this;
@@ -3688,7 +3687,7 @@ impl BoardView {
                     // row's own click/hover are suspended until commit.
                     row = row
                         .bg(theme.popover)
-                        .child(Icon::new(IconName::Folder).text_color(theme.muted_foreground))
+                        .child(folder_icon(expanded, theme.muted_foreground))
                         .child(
                             div().flex_1().min_w_0().h_6().child(
                                 Input::new(&self.explorer_rename_input)
@@ -3708,15 +3707,10 @@ impl BoardView {
                             }
                             cx.notify();
                         }))
-                        .child(
-                            Icon::new(if expanded {
-                                IconName::ChevronDown
-                            } else {
-                                IconName::ChevronRight
-                            })
-                            .text_color(theme.muted_foreground),
-                        )
-                        .child(Icon::new(IconName::Folder).text_color(theme.muted_foreground))
+                        // The folder is its own toggle — closed while its
+                        // contents are folded away, open while they show — so
+                        // the row needs no chevron in front of it.
+                        .child(folder_icon(expanded, theme.muted_foreground))
                         .child(div().flex_1().truncate().child(name.clone()));
                     // Row actions show only while the pointer is on the row,
                     // keeping the resting tree quiet.
@@ -3736,41 +3730,12 @@ impl BoardView {
                 let rel_open = rel.clone();
                 let rel_ren = rel.clone();
                 let rel_hover = rel.clone();
-                let rel_expand = rel.clone();
                 let renaming_this = renaming_rel.as_deref() == Some(rel.as_str());
                 let hovered_this =
                     self.explorer_hover.as_deref() == Some(rel.as_str()) && !renaming_this;
                 let sessions = self.explorer_board_sessions(rel, cx);
                 let has_sessions = !sessions.is_empty();
                 let sessions_expanded = has_sessions && self.explorer_expanded.contains(rel);
-                // The session level toggles from the chevron only; the rest of
-                // the row still opens the board.
-                let chevron = has_sessions.then(|| {
-                    let rel_toggle = rel_expand.clone();
-                    div()
-                        .id(SharedString::from(format!("explorer-sessions::{rel}")))
-                        .w_4()
-                        .h_full()
-                        .flex()
-                        .items_center()
-                        .flex_shrink_0()
-                        .cursor_pointer()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if !this.explorer_expanded.remove(&rel_toggle) {
-                                this.explorer_expanded.insert(rel_toggle.clone());
-                            }
-                            cx.notify();
-                        }))
-                        .child(
-                            Icon::new(if sessions_expanded {
-                                IconName::ChevronDown
-                            } else {
-                                IconName::ChevronRight
-                            })
-                            .text_color(theme.muted_foreground),
-                        )
-                });
                 // ＋ starts a fresh conversation for this board; ✎ renames it.
                 let rel_new_session = rel.clone();
                 let new_session_btn = div()
@@ -3808,7 +3773,7 @@ impl BoardView {
                             .unwrap_or_default();
                         this.start_renaming(rel_ren.clone(), false, current, window, cx);
                     }))
-                    .child(ic::pencil(icon_color(false, cx)));
+                    .child(Icon::new(gpui_kit_assets::IconName::Pencil));
                 let current_session = self
                     .ai_panel
                     .as_ref()
@@ -3838,11 +3803,14 @@ impl BoardView {
                 if renaming_this {
                     row = row
                         .bg(theme.popover)
-                        .child(Icon::new(IconName::File).text_color(if is_active {
-                            theme.primary
-                        } else {
-                            theme.muted_foreground
-                        }))
+                        .child(board_icon(
+                            sessions_expanded,
+                            if is_active {
+                                theme.primary
+                            } else {
+                                theme.muted_foreground
+                            },
+                        ))
                         .child(
                             div().flex_1().min_w_0().h_6().child(
                                 Input::new(&self.explorer_rename_input)
@@ -3882,19 +3850,31 @@ impl BoardView {
                             this.open_board(path, window, cx);
                         }
                     }));
-                    // Chevron gutter — boards without sessions get a blank
-                    // spacer so every icon column stays aligned.
-                    match chevron {
-                        Some(chevron) => row = row.child(chevron),
-                        None => row = row.child(div().w_4()),
-                    }
+                    // The icon is the row's state, with no chevron in front
+                    // of it: a blank page until its conversations show, then
+                    // a page with its lines showing. The count stays on a
+                    // folded board, which would otherwise look — and on a
+                    // single click, behave — like a board with nothing to
+                    // show.
                     row = row
-                        .child(Icon::new(IconName::File).text_color(if is_active {
-                            theme.primary
-                        } else {
-                            theme.muted_foreground
-                        }))
+                        .child(board_icon(
+                            sessions_expanded,
+                            if is_active {
+                                theme.primary
+                            } else {
+                                theme.muted_foreground
+                            },
+                        ))
                         .child(div().flex_1().truncate().child(name.clone()));
+                    if has_sessions {
+                        row = row.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(format!("{}个对话", sessions.len())),
+                        );
+                    }
                     // Row actions show only while the pointer is on the row,
                     // keeping the resting tree quiet.
                     if hovered_this {
@@ -3916,9 +3896,9 @@ impl BoardView {
                                     "explorer-session::{rel}::{sid}"
                                 )))
                                 .h_6()
-                                // Aligned with the parent board's file
-                                // icon column — the bot icon itself
-                                // marks the level, no extra indent.
+                                // Starts under the board's name — one icon and
+                                // the row gap past where the board's row
+                                // starts. The bot icon itself marks the level.
                                 .pl(indent + px(20.0))
                                 .pr_1()
                                 .rounded_md()
@@ -7439,6 +7419,28 @@ fn group_sessions_by_board() -> HashMap<String, Vec<SessionMeta>> {
         }
     }
     sessions
+}
+
+/// An explorer folder's icon, which is also its state: closed while its
+/// contents are folded away, open while they show.
+fn folder_icon(expanded: bool, color: Hsla) -> Icon {
+    Icon::new(if expanded {
+        IconName::FolderOpen
+    } else {
+        IconName::Folder
+    })
+    .text_color(color)
+}
+
+/// An explorer board's icon: a blank page while its conversations are folded
+/// away (or there are none), a page with its lines showing while they show.
+fn board_icon(conversations_showing: bool, color: Hsla) -> Icon {
+    Icon::new(if conversations_showing {
+        IconName::FileText
+    } else {
+        IconName::File
+    })
+    .text_color(color)
 }
 
 /// Small text button for the explorer header (＋白板 / ＋文件夹).

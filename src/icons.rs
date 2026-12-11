@@ -496,20 +496,53 @@ pub fn align_icon(c: Hsla, align: crate::scene::TextAlign) -> impl IntoElement {
 
 // Send/stop icons were moved to gpui-component's IconName enum (ArrowUp / Close).
 
-/// Edit/rename icon: a lucide-style diagonal pencil (closed barrel outline +
-/// ferrule line), drawn to visually match the SVG icon family used in the
-/// explorer rows (folder/file/plus), unlike the calligraphy `pen` tool icon.
-pub fn pencil(c: Hsla) -> impl IntoElement {
-    icon(c, |b| {
-        b.mv(3.5, 16.5); // tip
-        b.ln(13.4, 6.6); // upper edge to the cap shoulder
-        b.ln(15.7, 8.9); // cap, perpendicular to the barrel
-        b.ln(5.8, 18.8); // lower edge back down
-        b.cp(); // close at the tip
-                // Ferrule: the wood/eraser boundary line.
-        b.mv(6.3, 13.7);
-        b.ln(8.6, 16.0);
-    })
+// The kit's default asset bundle carries 106 icons and no pencil, so the
+// explorer's rename icon is embedded from the kit's full catalog.
+gpui_kit_assets::icon_assets!(ExtraKitIcons, [Pencil]);
+
+/// The app's icon assets: the kit's default bundle plus the catalog icons
+/// picked out above. An `Icon` whose SVG is missing from here renders blank,
+/// without any error.
+pub struct KitAssets;
+
+impl gpui::AssetSource for KitAssets {
+    fn load(&self, path: &str) -> gpui::Result<Option<std::borrow::Cow<'static, [u8]>>> {
+        if let Some(bytes) = gpui::AssetSource::load(&ExtraKitIcons, path)? {
+            return Ok(Some(bytes));
+        }
+        gpui_kit_assets::Assets.load(path)
+    }
+
+    fn list(&self, path: &str) -> gpui::Result<Vec<gpui::SharedString>> {
+        let mut paths = gpui_kit_assets::Assets.list(path)?;
+        paths.extend(gpui::AssetSource::list(&ExtraKitIcons, path)?);
+        paths.sort();
+        paths.dedup();
+        Ok(paths)
+    }
+}
+
+#[cfg(test)]
+mod kit_assets_tests {
+    use super::*;
+    use gpui::AssetSource;
+
+    #[test]
+    fn serves_the_pencil_and_the_default_icons() {
+        let pencil = gpui_kit_assets::IconName::Pencil.path().to_string();
+        // The default bundle rejects paths it does not carry.
+        assert!(gpui_kit_assets::Assets
+            .load(&pencil)
+            .unwrap_or(None)
+            .is_none());
+        let bytes = KitAssets
+            .load(&pencil)
+            .unwrap()
+            .expect("pencil.svg is embedded");
+        assert!(std::str::from_utf8(&bytes).unwrap().contains("<svg"));
+
+        assert!(KitAssets.load("icons/plus.svg").unwrap().is_some());
+    }
 }
 
 /// Explorer (workspace tree) icon: a panel with a sidebar strip and list
