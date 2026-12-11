@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::prelude::*;
@@ -368,6 +369,13 @@ pub struct BoardView {
     /// the current one. Consumed by render, outside any update stack
     /// (reading the panel's width inside AiPanel's update panics).
     pending_page_focus: Option<usize>,
+    /// The user clicked 适配 and has not panned or zoomed since. While so,
+    /// every change of the visible area — a side panel opening or closing,
+    /// the window resizing — fits the board's content into it again; manual
+    /// navigation drops it instead of yanking the user back.
+    auto_fit: bool,
+    /// The visible rect (x, y, w, h) that the last content fit was made for.
+    auto_fit_rect: Option<(f32, f32, f32, f32)>,
     /// The page the AI last operated on — the stickiness reference for the
     /// follow rule above. Manual page flips don't touch it.
     ai_focus_page: Option<usize>,
@@ -426,6 +434,13 @@ pub struct BoardView {
     /// Workspace-relative path of the explorer row under the pointer; the
     /// ＋/✎ action buttons show only on the hovered row.
     explorer_hover: Option<String>,
+    /// The toolbar's 「更多」 popover is showing. It exists only while the bar
+    /// has buttons that do not fit (see `render_toolbar`).
+    toolbar_more_open: bool,
+    /// Window content size (w, h) when the camera last agreed with the
+    /// viewport; a later change pans the camera half of it, so whatever was
+    /// centred stays centred — the rule the side panels' open/close follows.
+    viewport_seen: Option<(f32, f32)>,
     /// Sessions grouped by workspace-relative board path, refreshed together
     /// with the tree. The explorer renders them as an expandable level under
     /// each board.
@@ -533,6 +548,8 @@ impl BoardView {
             ],
             assets: crate::assets::AssetStore::new(workspace.data_dir().join("assets")),
             pending_page_focus: None,
+            auto_fit: false,
+            auto_fit_rect: None,
             ai_focus_page: None,
             page_anim: None,
             fade_veil: None,
@@ -552,6 +569,8 @@ impl BoardView {
             renaming: None,
             explorer_rename_input,
             explorer_hover: None,
+            toolbar_more_open: false,
+            viewport_seen: None,
             explorer_sessions: HashMap::new(),
             chat_compact,
             ai_panel_width_px: crate::ai::panel::DEFAULT_WIDTH,
@@ -601,6 +620,8 @@ impl BoardView {
             // the panel in exactly this saved mode — open without panning.
             view.open_ai_panel(false, window, cx);
         }
+        // Toasts start out clear of the toolbar (and of the panel just opened).
+        view.sync_toast_margins(cx);
         // Autosave ticker: while a board with a workspace file is dirty,
         // write it out every 1.5s (the file is always writeable — no dialog
         // path). Detached; the update fails and the loop exits when the
@@ -853,6 +874,12 @@ impl BoardView {
         // selection / committing an edit.
         if self.context_menu.is_some() {
             self.context_menu = None;
+            cx.notify();
+            return;
+        }
+        // The toolbar's 「更多」 popover absorbs Esc the same way.
+        if self.toolbar_more_open {
+            self.toolbar_more_open = false;
             cx.notify();
             return;
         }
@@ -2321,6 +2348,8 @@ impl BoardView {
             // applies while the user hasn't turned it off).
             self.workspace.set_chat_prefs(false, self.chat_compact);
             self.ai_panel_width_px = crate::ai::panel::DEFAULT_WIDTH;
+            self.sync_toast_margins(cx);
+            cx.refresh_windows();
         } else {
             self.open_ai_panel(true, window, cx);
         }
@@ -2353,6 +2382,8 @@ impl BoardView {
         }
         self.ai_panel = Some(panel);
         self.workspace.set_chat_prefs(true, self.chat_compact);
+        self.sync_toast_margins(cx);
+        cx.refresh_windows();
         cx.notify();
     }
 
@@ -2367,8 +2398,10 @@ impl BoardView {
 
     /// Refresh the cached panel width (called from the panel's resize-drag
     /// handler, which already holds the panel's update lease).
-    pub fn note_ai_panel_width(&mut self, w: f32) {
+    pub fn note_ai_panel_width(&mut self, w: f32, cx: &mut Context<Self>) {
         self.ai_panel_width_px = w;
+        self.sync_toast_margins(cx);
+        cx.refresh_windows();
     }
 
     // Settings page
@@ -2416,6 +2449,8 @@ impl BoardView {
         } else {
             self.camera.pan_by_screen(px(-panel_width / 2.0), px(0.0));
         }
+        self.sync_toast_margins(cx);
+        cx.refresh_windows();
         self.workspace
             .set_chat_prefs(self.ai_panel.is_some(), compact);
         cx.notify();
@@ -2765,6 +2800,47 @@ impl BoardView {
             (_, ActiveTool::Eraser) => CursorStyle::PointingHand,
             _ => CursorStyle::Crosshair,
         }
+    }
+
+    /// Keep what is centred in the window centred when the window itself
+    /// changes size — resized, maximized or restored, moved to a screen with
+    /// another scale factor. The side panels pan the camera by half of what
+    /// they take away; this is the same rule for the window's own edges.
+    /// `presenting` fits each page itself, so it is left alone there.
+    fn follow_viewport_resize(&mut self, viewport: Size<Pixels>, cx: &mut Context<Self>) {
+        let size = (f32::from(viewport.width), f32::from(viewport.height));
+        // The first real frame only records the size: the camera was restored
+        // from the board file for the window as it opens. (A hidden window's
+        // creation size does not count as one.)
+        let seen = self.viewport_seen.filter(|(w, h)| *w > 1.0 && *h > 1.0);
+        self.viewport_seen = Some(size);
+        let Some((w, h)) = seen else {
+            return;
+        };
+        if self.presenting.is_some() {
+            return;
+        }
+        let (dw, dh) = (size.0 - w, size.1 - h);
+        if dw.abs() >= 0.5 || dh.abs() >= 0.5 {
+            self.camera.pan_by_screen(px(dw / 2.0), px(dh / 2.0));
+            cx.notify();
+        }
+    }
+
+    /// Keep the app's toasts clear of the board's chrome: below the toolbar,
+    /// and to the left of the AI panel while it is docked on the right. The
+    /// kit anchors them to the window's top-right corner, which put them on
+    /// top of the panel's header buttons and of the toolbar's right end.
+    ///
+    /// Called whenever what covers the canvas changes, and from `render`: a
+    /// theme switch reloads the kit's notification settings.
+    fn sync_toast_margins(&self, cx: &mut App) {
+        let panel = if self.ai_panel.is_some() && !self.chat_compact {
+            self.ai_panel_width()
+        } else {
+            0.0
+        };
+        place_toasts(panel, cx);
     }
 
     /// The portion of the canvas that is actually visible. The canvas element
@@ -3205,6 +3281,8 @@ impl BoardView {
         self.scene.restore(file.elements);
         self.scene.pages = file.pages;
         self.camera = file.camera;
+        self.auto_fit = false;
+        self.auto_fit_rect = None;
         self.show_grid = file.show_grid;
         self.canvas_background = file.background;
         self.selection.clear();
@@ -3221,6 +3299,8 @@ impl BoardView {
         self.scene.restore(Vec::new());
         self.scene.pages = Vec::new();
         self.camera = Camera::default();
+        self.auto_fit = false;
+        self.auto_fit_rect = None;
         self.show_grid = false;
         self.canvas_background = None;
         self.selection.clear();
@@ -4001,6 +4081,7 @@ impl BoardView {
         };
         let vp = self.viewport_bounds(cx);
         self.camera.zoom_to_rect_exact(p.bounds(), vp.size);
+        self.auto_fit = false;
         self.page_fit = Some((
             self.camera,
             (vp.size.width.to_f64(), vp.size.height.to_f64()),
@@ -4020,6 +4101,8 @@ impl BoardView {
     /// Glide the camera to `to` over `dur_ms` (smoothstep). A 16ms tick task
     /// keeps frames coming; render advances the interpolation.
     fn animate_camera_to(&mut self, to: Camera, dur_ms: u64, cx: &mut Context<Self>) {
+        // A glide to a page is the user navigating: 适配 stops following.
+        self.auto_fit = false;
         if self.camera == to {
             return;
         }
@@ -4141,6 +4224,7 @@ impl BoardView {
         }
         let start = self.current_page_index().unwrap_or(0);
         self.presenting = Some(start);
+        self.auto_fit = false;
         // Chrome starts visible; the idle watcher below hides it.
         self.present_chrome_visible = true;
         self.present_last_move = Some(std::time::Instant::now());
@@ -4310,6 +4394,7 @@ impl BoardView {
         self.mark_dirty();
         let vp = self.viewport_bounds(cx);
         self.camera.zoom_to_fit(rect, vp.size);
+        self.auto_fit = false;
         self.set_notice(
             format!("已添加第 {number} 页「{title}」（{}）", ratio.label()),
             cx,
@@ -4318,6 +4403,7 @@ impl BoardView {
     }
 
     fn zoom_by(&mut self, factor: f64, cx: &mut Context<Self>) {
+        self.auto_fit = false;
         let vp = self.viewport_bounds(cx);
         let center = point(
             vp.origin.x + vp.size.width * 0.5,
@@ -4328,6 +4414,7 @@ impl BoardView {
     }
 
     fn zoom_reset(&mut self, cx: &mut Context<Self>) {
+        self.auto_fit = false;
         let vp = self.viewport_bounds(cx);
         let center = point(
             vp.origin.x + vp.size.width * 0.5,
@@ -4335,6 +4422,39 @@ impl BoardView {
         );
         let factor = 1.0 / self.camera.zoom;
         self.camera.zoom_at(factor, center, self.canvas_origin());
+        cx.notify();
+    }
+
+    /// 适配: fit everything on the board into the visible area, and keep
+    /// fitting it while the visible area changes — until the user pans or
+    /// zooms (see `follow_visible_area`).
+    fn fit_content(&mut self, cx: &mut Context<Self>) {
+        let Some(bounds) = self.scene.content_bounds() else {
+            return;
+        };
+        let vp = self.viewport_bounds(cx);
+        self.camera.zoom_to_fit(bounds, vp.size);
+        self.auto_fit = true;
+        self.auto_fit_rect = Some(visible_rect(vp));
+    }
+
+    /// Fit the content again after the visible area changed, while 适配 is
+    /// still in charge. The visible area is measured from the canvas's
+    /// bounds, which only its prepaint knows — so this runs from there, once
+    /// they are up to date.
+    fn follow_visible_area(&mut self, cx: &mut Context<Self>) {
+        if !self.auto_fit || self.presenting.is_some() {
+            return;
+        }
+        let vp = self.viewport_bounds(cx);
+        let rect = visible_rect(vp);
+        if self.auto_fit_rect == Some(rect) {
+            return;
+        }
+        if let Some(bounds) = self.scene.content_bounds() {
+            self.camera.zoom_to_fit(bounds, vp.size);
+        }
+        self.auto_fit_rect = Some(rect);
         cx.notify();
     }
 
@@ -4856,6 +4976,7 @@ impl BoardView {
             DragState::Panning { mut last_screen } => {
                 let dx = event.position.x - last_screen.x;
                 let dy = event.position.y - last_screen.y;
+                self.auto_fit = false;
                 self.camera.pan_by_screen(dx, dy);
                 last_screen = event.position;
                 self.drag = DragState::Panning { last_screen };
@@ -5431,6 +5552,7 @@ impl BoardView {
         if self.over_explorer(event.position) {
             return;
         }
+        self.auto_fit = false;
         let delta = event.delta.pixel_delta(px(20.0));
         if event.modifiers.control || event.modifiers.platform {
             let factor = (-delta.y.to_f64() * 0.002).exp();
@@ -6591,6 +6713,15 @@ impl BoardView {
 impl Render for BoardView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = crate::theme::chrome(cx);
+        // The 「更多」 popover may have nothing left to show — the window grew,
+        // or a panel closed, and every button is back on the bar.
+        if self.toolbar_more_open {
+            let buttons = self.toolbar_buttons();
+            if toolbar_layout(self.toolbar_available(), &buttons).0 == buttons.len() {
+                self.toolbar_more_open = false;
+            }
+        }
+        self.sync_toast_margins(cx);
         // Flush pending notices as toasts. Notice sources often run without a
         // Window (async tasks, action handlers); render is where one is finally
         // available, so parked messages become ephemeral toasts here instead of
@@ -6686,6 +6817,7 @@ impl Render for BoardView {
         // hijacked mid-presentation.
         if let Some(i) = self.pending_page_focus.take() {
             if self.presenting.is_none() {
+                self.auto_fit = false;
                 if let Some(p) = self.scene.pages.get(i) {
                     let bounds = p.bounds();
                     let vp = self.viewport_bounds(cx);
@@ -6784,7 +6916,12 @@ impl Render for BoardView {
             {
                 let this = this.clone();
                 move |bounds, window, cx| {
-                    this.update(cx, |v, _| v.canvas_bounds = bounds);
+                    let viewport = window.viewport_size();
+                    this.update(cx, |v, cx| {
+                        v.canvas_bounds = bounds;
+                        v.follow_viewport_resize(viewport, cx);
+                        v.follow_visible_area(cx);
+                    });
                     let view = this.read(cx);
                     view.build_paint(bounds, window)
                 }
@@ -7138,6 +7275,7 @@ impl Render for BoardView {
                             .children(self.render_context_menu(cx))
                             .when(self.explorer_open, |d| d.child(self.render_explorer(cx)))
                             .children(self.ai_panel.clone())
+                            .children(self.render_toolbar_more(cx))
                             // Settings page paints above every other chrome
                             // (AI panel included) — it's a full-area page.
                             .when(self.settings_open, |d| d.child(self.settings_page.clone()))
@@ -7366,6 +7504,218 @@ fn menu_separator(cx: &App) -> Div {
 
 /// Bar height (px). Compact but an easy click target.
 const MENU_BAR_HEIGHT: f32 = 30.0;
+
+/// A visible rect as four plain numbers, to tell one from the next.
+fn visible_rect(vp: Bounds<Pixels>) -> (f32, f32, f32, f32) {
+    (
+        f32::from(vp.origin.x),
+        f32::from(vp.origin.y),
+        f32::from(vp.size.width),
+        f32::from(vp.size.height),
+    )
+}
+
+/// One button of the top toolbar, as `BoardView::toolbar_buttons` lists them.
+struct ToolBarButton {
+    id: gpui::ElementId,
+    /// Tooltip text; on the 「更多」 popover it is the row's label.
+    label: &'static str,
+    key: Option<&'static str>,
+    active: bool,
+    /// A divider stands between this button and the one before it.
+    sep_before: bool,
+    icon: fn(Hsla) -> gpui::AnyElement,
+    action: Rc<dyn Fn(&mut BoardView, &mut Window, &mut Context<BoardView>)>,
+}
+
+/// The toolbar's `top_3` below the menu bar.
+const TOOLBAR_TOP: f32 = 12.0;
+/// How tall the toolbar is: `bar_container`'s `p_1` around its 32 px buttons.
+const BAR_HEIGHT: f32 = 40.0;
+/// Width of one `bar_icon_button`.
+const BAR_BUTTON_W: f32 = 36.0;
+/// `bar_container`'s `gap_1`, between two of its children.
+const BAR_GAP: f32 = 4.0;
+/// A `bar_divider`: its 1 px line and its `mx_1`.
+const BAR_DIVIDER_W: f32 = 9.0;
+/// `bar_container`'s `p_1`, on both sides.
+const BAR_PADDING: f32 = 8.0;
+/// Air the toolbar keeps to the side panels when it has to be cut short.
+const BAR_MARGIN: f32 = 8.0;
+/// Width of the toolbar's 「更多」 popover.
+const TOOLBAR_MORE_W: f32 = 208.0;
+
+/// Where the kit puts the app's toasts, given the width of the AI panel
+/// docked on the right (0 when it is closed or compact): below the toolbar,
+/// and clear of the panel. The toolbar sits under the menu bar on Windows.
+/// Edits the theme in place — a caller outside `render` follows with
+/// `cx.refresh_windows()` so that a toast already showing moves.
+fn place_toasts(panel: f32, cx: &mut App) {
+    let menu_bar = if cfg!(target_os = "macos") {
+        0.0
+    } else {
+        MENU_BAR_HEIGHT
+    };
+    let top = px(menu_bar + TOOLBAR_TOP + BAR_HEIGHT + 8.0);
+    let right = px(panel + 16.0);
+    let margins = &mut gpui_component::theme::Theme::global_mut(cx)
+        .notification
+        .margins;
+    if margins.top == top && margins.right == right {
+        return;
+    }
+    margins.top = top;
+    margins.right = right;
+}
+
+/// The vertical divider between two groups of toolbar buttons.
+fn bar_divider(cx: &App) -> Div {
+    let theme = crate::theme::chrome(cx);
+    div().w(px(1.0)).h_5().bg(theme.border).mx_1()
+}
+
+/// The width a toolbar takes with `buttons` buttons and `dividers` dividers.
+fn bar_width(buttons: usize, dividers: usize) -> f32 {
+    let children = buttons + dividers;
+    if children == 0 {
+        return 0.0;
+    }
+    BAR_PADDING
+        + buttons as f32 * BAR_BUTTON_W
+        + dividers as f32 * BAR_DIVIDER_W
+        + (children - 1) as f32 * BAR_GAP
+}
+
+/// How the toolbar fits in `available` px: how many of its leading buttons go
+/// on the bar, and how wide that bar is. All of them when the whole bar fits;
+/// otherwise as many as leave room — with air on both sides — for the 「更多」
+/// button that holds the rest.
+fn toolbar_layout(available: f32, buttons: &[ToolBarButton]) -> (usize, f32) {
+    let dividers = |upto: usize| {
+        buttons[..upto]
+            .iter()
+            .enumerate()
+            .filter(|(i, button)| *i > 0 && button.sep_before)
+            .count()
+    };
+    let n = buttons.len();
+    let full = bar_width(n, dividers(n));
+    if available >= full {
+        return (n, full);
+    }
+    for keep in (0..n).rev() {
+        // The kept buttons, a divider, and the 「更多」 button.
+        let width = bar_width(keep + 1, dividers(keep) + usize::from(keep > 0));
+        if width + 2.0 * BAR_MARGIN <= available || keep == 0 {
+            return (keep, width);
+        }
+    }
+    (0, bar_width(1, 0))
+}
+
+/// One row of the toolbar's 「更多」 popover: a button's glyph, label and
+/// shortcut, laid out like the canvas context menu's rows. A row whose button
+/// is on — the current tool — carries the toolbar's accent tint.
+fn toolbar_more_row(
+    id: impl Into<gpui::ElementId>,
+    active: bool,
+    icon: gpui::AnyElement,
+    label: SharedString,
+    shortcut: Option<SharedString>,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    cx: &App,
+) -> Stateful<Div> {
+    let theme = crate::theme::chrome(cx);
+    let mut row = div()
+        .id(id)
+        .h_7()
+        .px_2()
+        .rounded_sm()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .text_sm()
+        .text_color(theme.foreground)
+        .cursor_pointer()
+        .hover(|style| style.bg(theme.muted))
+        .on_click(on_click);
+    if active {
+        row = row.bg(theme.accent);
+    }
+    row.child(
+        div()
+            .w(px(crate::icons::S))
+            .flex()
+            .justify_center()
+            .child(icon),
+    )
+    .child(div().flex_1().child(label))
+    .when_some(shortcut, |row, key| {
+        row.child(
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(key),
+        )
+    })
+}
+
+#[cfg(test)]
+mod toolbar_layout_tests {
+    use super::{bar_width, toolbar_layout, BoardView, ToolBarButton};
+    use gpui::{div, Context, IntoElement, Window};
+    use std::rc::Rc;
+
+    fn button(sep_before: bool) -> ToolBarButton {
+        ToolBarButton {
+            id: "test".into(),
+            label: "test",
+            key: None,
+            active: false,
+            sep_before,
+            icon: |_| div().into_any_element(),
+            action: Rc::new(|_: &mut BoardView, _: &mut Window, _: &mut Context<BoardView>| {}),
+        }
+    }
+
+    /// The toolbar as `toolbar_buttons` lays it out: 18 buttons, a divider in
+    /// front of the first tool, of 撤销 and of 保存.
+    fn toolbar() -> Vec<ToolBarButton> {
+        let mut buttons: Vec<ToolBarButton> = (0..18).map(|_| button(false)).collect();
+        for at in [1, 13, 16] {
+            buttons[at].sep_before = true;
+        }
+        buttons
+    }
+
+    #[test]
+    fn a_wide_window_shows_every_button() {
+        let (keep, width) = toolbar_layout(1366.0 - 236.0 - 360.0, &toolbar());
+        assert_eq!(keep, 18);
+        assert_eq!(width, 763.0);
+    }
+
+    #[test]
+    fn a_narrow_strip_hands_the_rest_to_more() {
+        // 1280 px with both side panels open.
+        let (keep, width) = toolbar_layout(1280.0 - 236.0 - 360.0, &toolbar());
+        assert_eq!(keep, 14);
+        assert!(
+            width + 16.0 <= 684.0,
+            "the shortened bar has air on both sides"
+        );
+        // Taking one more button would not fit.
+        assert!(bar_width(16, 2) + 16.0 > 684.0);
+    }
+
+    #[test]
+    fn a_tiny_strip_keeps_only_more() {
+        let (keep, width) = toolbar_layout(60.0, &toolbar());
+        assert_eq!(keep, 0);
+        assert_eq!(width, bar_width(1, 0));
+    }
+}
 /// Width of each window caption button (minimize / maximize / close). Windows
 /// caption buttons are typically ~46px; matches the visual weight of the
 /// 30px-tall bar.
@@ -7806,13 +8156,115 @@ impl BoardView {
         cx.notify();
     }
 
+    /// The floating top toolbar, centred over the canvas between the side
+    /// panels. Every button is described once (`toolbar_buttons`), so the bar
+    /// can show as many as fit and hand the rest to a 「更多」 popover: with
+    /// both panels open on a narrower window the strip between them is shorter
+    /// than the bar, and a centred bar that does not fit loses its ends — the
+    /// explorer toggle and the Select tool among them.
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = crate::theme::chrome(cx);
-        use crate::icons as ic;
         let weak = cx.weak_entity();
+        let buttons = self.toolbar_buttons();
+        let (keep, _) = toolbar_layout(self.toolbar_available(), &buttons);
+        let mut bar = bar_container(cx);
+        for (i, button) in buttons.iter().enumerate() {
+            if i == keep {
+                // Everything from here on is in the popover.
+                if i > 0 {
+                    bar = bar.child(bar_divider(cx));
+                }
+                let weak_more = weak.clone();
+                bar = bar.child(
+                    bar_icon_button(
+                        "更多",
+                        self.toolbar_more_open,
+                        Icon::new(gpui_kit_assets::IconName::Ellipsis),
+                        cx,
+                    )
+                    .on_click(move |_, _, cx| {
+                        weak_more
+                            .update(cx, |this, cx| {
+                                this.toolbar_more_open = !this.toolbar_more_open;
+                                cx.notify();
+                            })
+                            .ok();
+                    })
+                    .with_toolbar_tooltip(&weak, "更多", None),
+                );
+                break;
+            }
+            if i > 0 && button.sep_before {
+                bar = bar.child(bar_divider(cx));
+            }
+            let action = button.action.clone();
+            let weak_click = weak.clone();
+            bar = bar.child(
+                bar_icon_button(
+                    button.id.clone(),
+                    button.active,
+                    (button.icon)(icon_color(button.active, cx)),
+                    cx,
+                )
+                .on_click(move |_, window, cx| {
+                    weak_click
+                        .update(cx, |this, cx| action(this, window, cx))
+                        .ok();
+                })
+                .with_toolbar_tooltip(&weak, button.label, button.key),
+            );
+        }
 
+        // Center the toolbar over the *canvas* area. When the AI panel (which
+        // docks to the right) is open, exclude its current width from the
+        // centering region so the toolbar stays visually centered in the
+        // remaining drawable space instead of drifting toward the panel. The
+        // left explorer panel shifts the canvas the same way on the left.
+        let panel_width = self.ai_panel_width();
+        let panel_open = self.ai_panel.is_some();
+
+        div()
+            .absolute()
+            .top(px(TOOLBAR_TOP))
+            .left_0()
+            .when(self.explorer_open, |d| d.left(px(Self::EXPLORER_W)))
+            .when(panel_open, |d| d.right(px(panel_width)))
+            .when(!panel_open, |d| d.right_0())
+            .flex()
+            .justify_center()
+            .child(bar)
+    }
+
+    /// The width the toolbar has between the side panels. Unknown (infinite)
+    /// on the first frame, before the canvas has been laid out.
+    fn toolbar_available(&self) -> f32 {
+        let window = f32::from(self.canvas_bounds.origin.x + self.canvas_bounds.size.width);
+        if window <= 1.0 {
+            return f32::INFINITY;
+        }
+        let left = if self.explorer_open {
+            Self::EXPLORER_W
+        } else {
+            0.0
+        };
+        let panel = if self.ai_panel.is_some() {
+            self.ai_panel_width()
+        } else {
+            0.0
+        };
+        (window - left - panel).max(0.0)
+    }
+
+    /// The toolbar's buttons, left to right: which tool or command each one
+    /// stands for, and whether a divider stands in front of it.
+    fn toolbar_buttons(&self) -> Vec<ToolBarButton> {
+        use crate::icons as ic;
         // (tool enum, label, key hint, icon factory) — keys mirror main.rs.
-        let tools: [(ActiveTool, &str, &str, fn(Hsla) -> gpui::AnyElement); 10] = [
+        let tools: [(
+            ActiveTool,
+            &'static str,
+            &'static str,
+            fn(Hsla) -> gpui::AnyElement,
+        ); 10] = [
             (ActiveTool::Select, "选择", "V", |c| {
                 ic::select(c).into_any_element()
             }),
@@ -7845,36 +8297,26 @@ impl BoardView {
             }),
         ];
 
-        let mut bar = bar_container(cx);
         // 白板（目录面板）开关居首：面板停靠在左侧，开关放工具栏最左端；
         // 面板打开后工具栏整体右移，按钮恰好贴着面板右缘。
-        let weak_explorer = weak.clone();
         let explorer_active = self.explorer_open;
-        bar = bar
-            .child(
-                bar_icon_button(
-                    "白板",
-                    explorer_active,
-                    ic::explorer(icon_color(explorer_active, cx)),
-                    cx,
-                )
-                .on_click(move |_, _, cx| {
-                    weak_explorer
-                        .update(cx, |this, cx| this.toggle_explorer(cx))
-                        .ok();
-                })
-                .with_toolbar_tooltip(&weak, "目录面板", Some("Ctrl+E")),
-            )
-            .child(div().w(px(1.0)).h_5().bg(theme.border).mx_1());
+        let mut out = vec![ToolBarButton {
+            id: "白板".into(),
+            label: "目录面板",
+            key: Some("Ctrl+E"),
+            active: explorer_active,
+            sep_before: false,
+            icon: |c| ic::explorer(c).into_any_element(),
+            action: Rc::new(|this, _, cx| this.toggle_explorer(cx)),
+        }];
         // Whether a modifier is held that would trigger a temporary gesture —
         // used to highlight Hand (Ctrl) / Pen (Shift) even before the button is
         // pressed, for immediate visual feedback. Ignored while editing text.
         let ctrl_held =
             (self.modifiers.control || self.modifiers.platform) && self.editing.is_none();
         let shift_held = self.modifiers.shift && self.editing.is_none();
-        for (tool, label, key, icon_fn) in tools {
-            let weak = weak.clone();
-            let weak_tt = weak.clone();
+        let mut first_tool = true;
+        for (tool, label, key, icon) in tools {
             // Highlight the tool matching a live gesture: while Ctrl-drag pans
             // (Hand) or Shift-drag sketches (Pen), the current tool is unchanged
             // but those tools should look active. Also highlight on the modifier
@@ -7884,110 +8326,165 @@ impl BoardView {
                     && tool == ActiveTool::Hand)
                 || ((self.temp_pen || (shift_held && matches!(self.drag, DragState::Idle)))
                     && tool == ActiveTool::Pen);
-            bar = bar.child(
-                bar_icon_button(
-                    gpui::ElementId::Name(label.into()),
-                    active,
-                    icon_fn(icon_color(active, cx)),
-                    cx,
-                )
-                .on_click(move |_, window, cx| {
-                    weak.update(cx, |this, cx| this.set_tool(tool, window, cx))
-                        .ok();
-                })
-                .with_toolbar_tooltip(&weak_tt, label, Some(key)),
-            );
+            out.push(ToolBarButton {
+                id: gpui::ElementId::Name(label.into()),
+                label,
+                key: Some(key),
+                active,
+                // A divider sets the tools off from the explorer toggle.
+                sep_before: std::mem::take(&mut first_tool),
+                icon,
+                action: Rc::new(move |this, window, cx| this.set_tool(tool, window, cx)),
+            });
         }
 
         // 插入图片（非工具：点击弹出文件对话框，图片作为元素嵌入画布）。
-        let weak_img = weak.clone();
-        bar = bar.child(
-            bar_icon_button("图片", false, ic::image(icon_color(false, cx)), cx)
-                .on_click(move |_, window, cx| {
-                    weak_img
-                        .update(cx, |this, cx| this.insert_image_via_dialog(window, cx))
-                        .ok();
-                })
-                .with_toolbar_tooltip(&weak, "插入图片", Some("Ctrl+I")),
-        );
-
+        out.push(ToolBarButton {
+            id: "图片".into(),
+            label: "插入图片",
+            key: Some("Ctrl+I"),
+            active: false,
+            sep_before: false,
+            icon: |c| ic::image(c).into_any_element(),
+            action: Rc::new(|this, window, cx| this.insert_image_via_dialog(window, cx)),
+        });
         // 插入位图画布（非工具：放置一块可水彩/飞白绘画的光栅画板）。
-        let weak_canvas = weak.clone();
-        bar = bar.child(
-            bar_icon_button("画布", false, ic::canvas_board(icon_color(false, cx)), cx)
-                .on_click(move |_, _, cx| {
-                    weak_canvas
-                        .update(cx, |this, cx| this.insert_canvas(cx))
-                        .ok();
-                })
-                .with_toolbar_tooltip(&weak, "插入位图画布", None),
-        );
+        out.push(ToolBarButton {
+            id: "画布".into(),
+            label: "插入位图画布",
+            key: None,
+            active: false,
+            sep_before: false,
+            icon: |c| ic::canvas_board(c).into_any_element(),
+            action: Rc::new(|this, _, cx| this.insert_canvas(cx)),
+        });
+        out.push(ToolBarButton {
+            id: "撤销".into(),
+            label: "撤销",
+            key: Some("Ctrl+Z"),
+            active: false,
+            sep_before: true,
+            icon: |c| ic::undo(c).into_any_element(),
+            action: Rc::new(|this, window, cx| this.undo(window, cx)),
+        });
+        out.push(ToolBarButton {
+            id: "重做".into(),
+            label: "重做",
+            key: Some("Ctrl+Shift+Z"),
+            active: false,
+            sep_before: false,
+            icon: |c| ic::redo(c).into_any_element(),
+            action: Rc::new(|this, window, cx| this.redo(window, cx)),
+        });
+        out.push(ToolBarButton {
+            id: "保存".into(),
+            label: "保存",
+            key: Some("Ctrl+S"),
+            active: false,
+            sep_before: true,
+            icon: |c| ic::save(c).into_any_element(),
+            action: Rc::new(|this, _, cx| this.save(cx)),
+        });
+        out.push(ToolBarButton {
+            id: "打开".into(),
+            label: "打开场景",
+            key: Some("Ctrl+O"),
+            active: false,
+            sep_before: false,
+            icon: |c| ic::open(c).into_any_element(),
+            action: Rc::new(|this, window, cx| this.open(window, cx)),
+        });
+        out.push(ToolBarButton {
+            id: "AI".into(),
+            label: "AI无界",
+            key: Some("Ctrl+B"),
+            active: self.ai_panel.is_some(),
+            sep_before: false,
+            icon: |c| ic::ai(c).into_any_element(),
+            action: Rc::new(|this, window, cx| this.toggle_ai_panel(window, cx)),
+        });
+        out
+    }
 
-        let weak_undo = weak.clone();
-        let weak_redo = weak.clone();
-        let weak_save = weak.clone();
-        let weak_open = weak.clone();
-        let weak_ai = weak.clone();
-        let ai_active = self.ai_panel.is_some();
-        bar = bar
-            .child(div().w(px(1.0)).h_5().bg(theme.border).mx_1())
-            .child(
-                bar_icon_button("撤销", false, ic::undo(icon_color(false, cx)), cx)
-                    .on_click(move |_, window, cx| {
-                        weak_undo.update(cx, |this, cx| this.undo(window, cx)).ok();
-                    })
-                    .with_toolbar_tooltip(&weak, "撤销", Some("Ctrl+Z")),
-            )
-            .child(
-                bar_icon_button("重做", false, ic::redo(icon_color(false, cx)), cx)
-                    .on_click(move |_, window, cx| {
-                        weak_redo.update(cx, |this, cx| this.redo(window, cx)).ok();
-                    })
-                    .with_toolbar_tooltip(&weak, "重做", Some("Ctrl+Shift+Z")),
-            )
-            .child(div().w(px(1.0)).h_5().bg(theme.border).mx_1())
-            .child(
-                bar_icon_button("保存", false, ic::save(icon_color(false, cx)), cx)
-                    .on_click(move |_, _, cx| {
-                        weak_save.update(cx, |this, cx| this.save(cx)).ok();
-                    })
-                    .with_toolbar_tooltip(&weak, "保存", Some("Ctrl+S")),
-            )
-            .child(
-                bar_icon_button("打开", false, ic::open(icon_color(false, cx)), cx)
-                    .on_click(move |_, window, cx| {
-                        weak_open.update(cx, |this, cx| this.open(window, cx)).ok();
-                    })
-                    .with_toolbar_tooltip(&weak, "打开场景", Some("Ctrl+O")),
-            )
-            .child(
-                bar_icon_button("AI", ai_active, ic::ai(icon_color(ai_active, cx)), cx)
-                    .on_click(move |_, window, cx| {
-                        weak_ai
-                            .update(cx, |this, cx| this.toggle_ai_panel(window, cx))
-                            .ok();
-                    })
-                    .with_toolbar_tooltip(&weak, "AI无界", Some("Ctrl+B")),
-            );
+    /// The toolbar's 「更多」 popover: the buttons that did not fit on the
+    /// bar. A click-away layer goes under the card; it also swallows the
+    /// mouse-down that dismisses the popover, so the 「更多」 button does not
+    /// reopen it with that same click.
+    fn render_toolbar_more(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        if !self.toolbar_more_open || self.presenting.is_some() {
+            return Vec::new();
+        }
+        let buttons = self.toolbar_buttons();
+        let available = self.toolbar_available();
+        let (keep, bar_width_shown) = toolbar_layout(available, &buttons);
+        if keep >= buttons.len() {
+            return Vec::new();
+        }
+        let theme = crate::theme::chrome(cx);
+        let weak = cx.weak_entity();
+        let left = if self.explorer_open {
+            Self::EXPLORER_W
+        } else {
+            0.0
+        };
+        // Under the bar's right end, where the 「更多」 button is.
+        let card_left =
+            (left + (available + bar_width_shown) / 2.0 - TOOLBAR_MORE_W).max(left + BAR_MARGIN);
 
-        // Center the toolbar over the *canvas* area. When the AI panel (which
-        // docks to the right) is open, exclude its current width from the
-        // centering region so the toolbar stays visually centered in the
-        // remaining drawable space instead of drifting toward the panel. The
-        // left explorer panel shifts the canvas the same way on the left.
-        let panel_width = self.ai_panel_width();
-        let panel_open = self.ai_panel.is_some();
-
-        div()
+        let mut card = div()
+            .id("toolbar-more")
             .absolute()
-            .top_3()
-            .left_0()
-            .when(self.explorer_open, |d| d.left(px(Self::EXPLORER_W)))
-            .when(panel_open, |d| d.right(px(panel_width)))
-            .when(!panel_open, |d| d.right_0())
+            .top(px(TOOLBAR_TOP + BAR_HEIGHT + 4.0))
+            .left(px(card_left))
+            .w(px(TOOLBAR_MORE_W))
+            .bg(theme.popover)
+            .border_1()
+            .border_color(theme.border)
+            .rounded_md()
+            .shadow_lg()
+            .p_1()
             .flex()
-            .justify_center()
-            .child(bar)
+            .flex_col()
+            .gap_0p5()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
+        for button in &buttons[keep..] {
+            let action = button.action.clone();
+            let weak_row = weak.clone();
+            card = card.child(toolbar_more_row(
+                SharedString::from(format!("toolbar-more::{}", button.label)),
+                button.active,
+                (button.icon)(icon_color(button.active, cx)),
+                button.label.into(),
+                button.key.map(SharedString::from),
+                move |_, window, cx| {
+                    weak_row
+                        .update(cx, |this, cx| {
+                            this.toolbar_more_open = false;
+                            action(this, window, cx);
+                            cx.notify();
+                        })
+                        .ok();
+                },
+                cx,
+            ));
+        }
+        vec![
+            div()
+                .id("toolbar-more-dismiss")
+                .absolute()
+                .inset_0()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.toolbar_more_open = false;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
+                .into_any_element(),
+            card.into_any_element(),
+        ]
     }
 
     /// The fill style shared by every selected element, when the selection is
@@ -9006,11 +9503,8 @@ impl BoardView {
                             .on_click(move |_, _, cx| {
                                 weak_fit
                                     .update(cx, |this, cx| {
-                                        if let Some(bounds) = this.scene.content_bounds() {
-                                            let viewport = this.viewport_bounds(cx).size;
-                                            this.camera.zoom_to_fit(bounds, viewport);
-                                            cx.notify();
-                                        }
+                                        this.fit_content(cx);
+                                        cx.notify();
                                     })
                                     .ok();
                             }),
