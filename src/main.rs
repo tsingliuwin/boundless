@@ -236,7 +236,10 @@ fn main() {
             boundless::updater::cleanup_old();
 
             let bounds = Bounds::centered(None, size(px(1440.0), px(900.0)), cx);
-            cx.open_window(
+            // gpui-pre 0.3.16 opens the window on a later turn of the event
+            // loop and hands back a task: dropping one that has not finished
+            // cancels the window, so the task outlives this closure.
+            let open = cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     titlebar: Some(TitlebarOptions {
@@ -274,8 +277,15 @@ fn main() {
                     let view: AnyView = cx.new(|cx| BoardView::new(window, cx)).into();
                     cx.new(|cx| Root::new(view, window, cx))
                 },
-            )
-            .unwrap();
+            );
+            cx.spawn(async move |_| {
+                if let Err(e) = open.await {
+                    append_exit_diag(&format!(
+                        "[exit-diag] failed to open the main window: {e:#}\n"
+                    ));
+                }
+            })
+            .detach();
             cx.activate(true);
         });
 }

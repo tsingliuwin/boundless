@@ -84,7 +84,9 @@ use gpui::{
 };
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
@@ -1963,9 +1965,14 @@ fn main() {
                 ..Default::default()
             };
             let the_board: Rc<RefCell<Option<Entity<BoardView>>>> = Rc::default();
-            let window: AnyWindowHandle = if app_board.is_some() {
+            // gpui-pre 0.3.16 opens the window on a later turn of the event
+            // loop; the probe carries on once it exists.
+            let open: Pin<Box<dyn Future<Output = anyhow::Result<AnyWindowHandle>>>> = if app_board
+                .is_some()
+            {
                 let slot = the_board.clone();
-                cx.open_window(
+                let file = app_board.clone();
+                let open = cx.open_window(
                     WindowOptions {
                         titlebar: Some(TitlebarOptions {
                             title: Some("Boundless".into()),
@@ -1974,41 +1981,48 @@ fn main() {
                         }),
                         ..window_options
                     },
-                    |window, cx| {
+                    move |window, cx| {
                         let board = cx.new(|cx| BoardView::new(window, cx));
                         *slot.borrow_mut() = Some(board.clone());
                         if show {
                             // Shown for a human: on our board, not an empty one.
-                            let file = app_board.clone().unwrap();
-                            board.update(cx, |view, cx| view.open_board(file, window, cx));
+                            board.update(cx, |view, cx| view.open_board(file.unwrap(), window, cx));
                         }
                         let view: gpui::AnyView = board.into();
                         cx.new(|cx| gpui_component::Root::new(view, window, cx))
                     },
-                )
-                .unwrap()
-                .into()
+                );
+                Box::pin(async move { open.await.map(|window| window.into()) })
             } else {
-                cx.open_window(window_options, |_window, cx| {
+                // The task below keeps its own handles; the view gets copies.
+                let (bench, wash, canvas) = (bench.clone(), wash.clone(), canvas.clone());
+                let open = cx.open_window(window_options, move |_window, cx| {
                     cx.new(|_| FillRepro {
                         options,
-                        bench: bench.clone(),
-                        wash: wash.clone(),
-                        canvas: canvas.clone(),
+                        bench,
+                        wash,
+                        canvas,
                     })
-                })
-                .unwrap()
-                .into()
+                });
+                Box::pin(async move { open.await.map(|window| window.into()) })
             };
-            if show {
-                cx.activate(true);
-                return;
-            }
             // A hidden window is never placed, so it keeps its creation size — a
             // 1x1 render target, which would cull every path — and it gets no
             // frames. Give it the probe's size, wait for that to land, then draw
             // by hand.
             cx.spawn(async move |cx| {
+                let window = match open.await {
+                    Ok(window) => window,
+                    Err(e) => {
+                        eprintln!("fill probe ({mode:?}): cannot open its window: {e:#}");
+                        cx.update(|cx| finish(3, cx));
+                        return;
+                    }
+                };
+                if show {
+                    cx.update(|cx| cx.activate(true));
+                    return;
+                }
                 cx.update(|cx| {
                     window
                         .update(cx, |_, window, _| window.resize(mode.window()))
