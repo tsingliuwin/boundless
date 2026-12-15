@@ -160,8 +160,10 @@ fn main() {
                 // 图片时也能嵌入；两者都限定 CANVAS 上下文，不影响输入框。
                 KeyBinding::new("ctrl-i", InsertImage, Some(CANVAS)),
                 KeyBinding::new("ctrl-v", PasteImage, Some(CANVAS)),
-                KeyBinding::new("delete", DeleteSelection, Some(CANVAS)),
+                // Backspace first: where a menu lists the action's shortcut it
+                // shows the binding registered last, and Delete reads better.
                 KeyBinding::new("backspace", DeleteSelection, Some(CANVAS)),
+                KeyBinding::new("delete", DeleteSelection, Some(CANVAS)),
                 KeyBinding::new("escape", CancelOp, Some(CANVAS)),
                 KeyBinding::new("ctrl-shift-]", BringToFront, Some(CANVAS)),
                 KeyBinding::new("ctrl-shift-[", SendToBack, Some(CANVAS)),

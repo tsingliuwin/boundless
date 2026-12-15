@@ -20,20 +20,21 @@ use crate::render::rough::{color_u32, ops_for_element, PaintOp};
 use crate::render::wash::{WashCache, WashDraw};
 use crate::render::{dot_grid, handle_rects, measure_text, point_handle_rects, ShapedTextLine};
 use crate::scene::{
-    pages::PageRatio, CanvasBrush, CanvasStroke, CanvasStrokeStyle, Element, ElementId,
-    ElementKind, ElementStyle, LineType, PaperTexture, Scene, SceneFile, StrokeStyle, TextAlign,
-    WBounds, WPoint, DEFAULT_FONT_SIZE, LINE_HEIGHT,
+    pages::PageRatio, Brush, CanvasBrush, CanvasStroke, CanvasStrokeStyle, Element, ElementId,
+    ElementKind, ElementStyle, FillStyle, LineType, PaperTexture, Scene, SceneFile, StrokeStyle,
+    TextAlign, WBounds, WPoint, DEFAULT_FONT_SIZE, LINE_HEIGHT,
 };
 use crate::settings_page::SettingsPage;
 use crate::text::{utf16_to_utf8, utf8_to_utf16, TextEditSession};
 use crate::tools::{ActiveTool, DragState, PointTarget};
 use crate::workspace::{self, Workspace};
-use gpui_component::button::{Button, ButtonVariants};
+use gpui_component::button::{Button, ButtonVariants, Toggle, ToggleGroup, ToggleVariants};
+use gpui_component::description_list::DescriptionList;
 use gpui_component::h_flex;
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::kbd::Kbd;
 use gpui_component::list::ListItem;
-use gpui_component::menu::AppMenuBar;
+use gpui_component::menu::{AppMenuBar, PopupMenu, PopupMenuItem};
 use gpui_component::notification::Notification;
 use gpui_component::popover::Popover;
 use gpui_component::progress::Progress;
@@ -43,6 +44,7 @@ use gpui_component::tree::{Tree, TreeEntry, TreeEvent, TreeItem, TreeState};
 use gpui_component::v_flex;
 use gpui_component::ActiveTheme;
 use gpui_component::Selectable;
+use gpui_component::TitleBar;
 use gpui_component::{Icon, IconName, Sizable, WindowExt};
 // Registers a hand-rolled element (one with an id) so the UI driver can find
 // it. The kit's own controls register themselves.
@@ -350,6 +352,9 @@ pub struct BoardView {
     /// Open right-click context menu (layer ops / delete / delete-vertex).
     /// None when closed.
     context_menu: Option<ContextMenuState>,
+    /// The kit menu drawn for an open `context_menu`, from
+    /// `open_context_menu` until the menu dismisses itself.
+    context_menu_view: Option<Entity<PopupMenu>>,
     /// Whether the dot grid is painted behind the canvas. Toggled from the
     /// zoom-bar; persisted in the scene file.
     show_grid: bool,
@@ -569,6 +574,7 @@ impl BoardView {
             temp_pan: false,
             modifiers: Modifiers::default(),
             context_menu: None,
+            context_menu_view: None,
             show_grid: false,
             canvas_background: None,
             presenting: None,
@@ -908,9 +914,13 @@ impl BoardView {
             return;
         }
         // An open context menu absorbs Esc: close it instead of clearing the
-        // selection / committing an edit.
+        // selection / committing an edit. The menu takes Esc itself while it
+        // has the focus and hands the focus back; one closed this way does
+        // not, so the board takes the focus here.
         if self.context_menu.is_some() {
             self.context_menu = None;
+            self.context_menu_view = None;
+            self.focus_handle.focus(window, cx);
             cx.notify();
             return;
         }
@@ -2448,6 +2458,7 @@ impl BoardView {
     /// float above the page, and re-syncs the fields from disk.
     pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.context_menu = None;
+        self.context_menu_view = None;
         self.settings_open = true;
         self.settings_page
             .update(cx, |page, cx| page.open(window, cx));
@@ -4526,10 +4537,12 @@ impl BoardView {
         if cfg!(target_os = "windows") && event.position.y < px(MENU_BAR_HEIGHT) {
             return;
         }
-        // A left click closes any open context menu (the backdrop normally
-        // intercepts this, but guard anyway for clicks reaching the canvas).
+        // A left click closes any open context menu. The menu dismisses
+        // itself on the same click; this keeps a click that reached the
+        // canvas from leaving it drawn.
         if self.context_menu.is_some() {
             self.context_menu = None;
+            self.context_menu_view = None;
             cx.notify();
         }
         // Ignore clicks that land on the AI panel - the panel owns those (its
@@ -4856,11 +4869,7 @@ impl BoardView {
                             .map(|el| el.absolute_points().len() > 2)
                             .unwrap_or(false);
                         if can_delete {
-                            self.context_menu = Some(ContextMenuState {
-                                position: event.position,
-                                vertex: Some(*index),
-                            });
-                            cx.notify();
+                            self.open_context_menu(event.position, Some(*index), window, cx);
                         }
                         return;
                     }
@@ -4884,12 +4893,105 @@ impl BoardView {
             }
         }
         if !self.selection.is_empty() {
-            self.context_menu = Some(ContextMenuState {
-                position: event.position,
-                vertex: None,
-            });
-            cx.notify();
+            self.open_context_menu(event.position, None, window, cx);
         }
+    }
+
+    /// Open the right-click menu at `position`: the kit's `PopupMenu`, drawn
+    /// by `render_context_menu` until it dismisses itself — an item picked,
+    /// Esc, a click outside — and the board forgets it.
+    fn open_context_menu(
+        &mut self,
+        position: Point<Pixels>,
+        vertex: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let weak = cx.weak_entity();
+        let ids = self.selection.clone();
+        // Layer ops are greyed out while the move can't apply.
+        let enabled = [
+            self.scene.can_front(&ids),
+            self.scene.can_forward(&ids),
+            self.scene.can_backward(&ids),
+            self.scene.can_back(&ids),
+        ];
+        // Shortcut badges are read from the binding of each item's action,
+        // and the focus comes back here when the menu closes.
+        let focus = self.focus_handle.clone();
+        let menu = PopupMenu::build(window, cx, move |menu, _, _| {
+            let reorder = |op: LayerOp| {
+                let weak = weak.clone();
+                move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                    weak.update(cx, |board, cx| board.reorder_layers(op, cx))
+                        .ok();
+                }
+            };
+            let mut menu = menu.action_context(focus.clone()).min_w(px(190.0));
+            // Contextual: delete the vertex under the cursor (selected
+            // line/arrow).
+            if let Some(index) = vertex {
+                let weak = weak.clone();
+                menu = menu
+                    .item(PopupMenuItem::new("删除顶点").on_click(move |_, _, cx| {
+                        weak.update(cx, |board, cx| board.delete_vertex(index, cx))
+                            .ok();
+                    }))
+                    .item(PopupMenuItem::separator());
+            }
+            for ((op, label, icon), enabled) in [
+                (LayerOp::ToFront, "置于顶层", IconName::ArrowUp),
+                (LayerOp::Forward, "上移一层", IconName::ChevronUp),
+                (LayerOp::Backward, "下移一层", IconName::ChevronDown),
+                (LayerOp::ToBack, "置于底层", IconName::ArrowDown),
+            ]
+            .into_iter()
+            .zip(enabled)
+            {
+                // The action is only what the shortcut badge is read from:
+                // the click runs the op directly, as the toolbar does.
+                let action: Box<dyn gpui::Action> = match op {
+                    LayerOp::ToFront => Box::new(BringToFront),
+                    LayerOp::Forward => Box::new(BringForward),
+                    LayerOp::Backward => Box::new(SendBackward),
+                    LayerOp::ToBack => Box::new(SendToBack),
+                };
+                menu = menu.item(
+                    PopupMenuItem::new(label)
+                        .icon(Icon::new(icon))
+                        .action(action)
+                        .disabled(!enabled)
+                        .on_click(reorder(op)),
+                );
+            }
+            let weak_delete = weak.clone();
+            menu.item(PopupMenuItem::separator()).item(
+                PopupMenuItem::new("删除")
+                    .icon(Icon::new(IconName::Delete))
+                    .action(Box::new(DeleteSelection))
+                    .disabled(ids.is_empty())
+                    .on_click(move |_, _, cx| {
+                        weak_delete
+                            .update(cx, |board, cx| board.delete_selection(cx))
+                            .ok();
+                    }),
+            )
+        });
+        cx.subscribe(&menu, |this, menu, _: &DismissEvent, cx| {
+            // A right-click elsewhere opens the next menu before this one's
+            // dismissal is delivered: only forget the menu that dismissed.
+            if this.context_menu_view.as_ref() == Some(&menu) {
+                this.context_menu = None;
+                this.context_menu_view = None;
+                cx.notify();
+            }
+        })
+        .detach();
+        // The menu takes the keyboard (arrows, Enter, Esc) while it is open.
+        menu.focus_handle(cx).focus(window, cx);
+        self.context_menu = Some(ContextMenuState { position, vertex });
+        self.context_menu_view = Some(menu);
+        cx.notify();
     }
 
     fn on_middle_down(
@@ -7190,34 +7292,16 @@ impl Render for BoardView {
                 this.check_for_updates(cx, false)
             }))
             .on_action(cx.listener(|_, _: &About, window, cx| {
-                let theme = crate::theme::chrome(cx);
                 window.open_alert_dialog(cx, move |alert, _, _| {
-                    let theme = theme;
                     alert
                         .title("关于无界白板")
                         .description(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .py_1()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .child(format!("版本 v{}", env!("CARGO_PKG_VERSION"))),
-                                )
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(theme.muted_foreground)
-                                        .child("无限手绘白板 —— AI 智能体直接在画布上作画。"),
-                                )
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(theme.muted_foreground)
-                                        .child("以 AGPL-3.0 许可证开源。"),
-                                ),
+                            DescriptionList::new()
+                                .columns(1)
+                                .label_width(px(72.0))
+                                .item("版本", format!("v{}", env!("CARGO_PKG_VERSION")), 1)
+                                .item("简介", "无限手绘白板 —— AI 智能体直接在画布上作画。", 1)
+                                .item("许可证", "AGPL-3.0 开源", 1),
                         )
                         .ok_text("知道了")
                         .on_ok(|_, _, _| true)
@@ -7308,7 +7392,7 @@ impl Render for BoardView {
                             .child(self.render_zoom_bar(cx))
                             .child(self.render_page_bar(cx))
                             .child(self.render_notice_bar(cx))
-                            .children(self.render_context_menu(cx))
+                            .children(self.render_context_menu(window))
                             .when(self.explorer_open, |d| d.child(self.render_explorer(cx)))
                             .children(self.ai_panel.clone())
                             // Settings page paints above every other chrome
@@ -7353,7 +7437,6 @@ const BG_COLORS: [Option<u32>; 5] = [
     Some(0xffec99),
 ];
 const STROKE_WIDTHS: [(f64, f32); 3] = [(1.0, 1.0), (2.0, 2.0), (4.0, 4.0)];
-const ROUGHNESSES: [f32; 3] = [0.0, 1.0, 2.0];
 /// Font size presets: (font size in world units, glyph icon size in px).
 /// The button icon is an "A" drawn at increasing sizes, Excalidraw-style.
 const TEXT_SIZES: [(f64, f32); 4] = [(16.0, 10.0), (24.0, 13.0), (36.0, 16.0), (56.0, 19.0)];
@@ -7413,45 +7496,79 @@ fn bar_text_button(id: impl Into<gpui::ElementId>, label: &'static str) -> Butto
     Button::new(id).compact().ghost().px_2().child(label)
 }
 
-/// A square button whose icon is a text glyph (e.g. "A" / "Aa") drawn at a
-/// given pixel size, optionally in a specific font family. Used for the
-/// font size / font family pickers, where the glyph itself is the preview.
-fn glyph_button(
-    id: impl Into<gpui::ElementId>,
-    active: bool,
-    glyph_px: f32,
-    text: &'static str,
-    font_family: Option<&'static str>,
-    cx: &App,
-) -> Stateful<Div> {
-    let theme = cx.theme();
-    let mut glyph = div()
+/// The style bar's rows of choices, in the order each row shows them. Each
+/// row is one kit `ToggleGroup` that always has a choice in force.
+const FILL_STYLES: [(&str, FillStyle); 5] = [
+    ("纹", FillStyle::Hachure),
+    ("密", FillStyle::Dense),
+    ("实", FillStyle::Solid),
+    ("彩", FillStyle::Watercolor),
+    ("渐", FillStyle::Gradient),
+];
+const BRUSHES: [(&str, Option<Brush>); 3] = [
+    ("钢笔", None),
+    ("铅笔", Some(Brush::Pencil)),
+    ("飞白", Some(Brush::DryBrush)),
+];
+const CANVAS_BRUSHES: [(&str, CanvasBrush); 3] = [
+    ("水彩", CanvasBrush::Watercolor),
+    ("钢笔", CanvasBrush::Ink),
+    ("飞白", CanvasBrush::DryBrush),
+];
+/// Font family pickers, with the hint that names them.
+const FONT_FAMILIES: [(&str, &str); 2] = [
+    (crate::render::HANDWRITTEN_FONT, "手写体"),
+    (crate::render::SYSTEM_FONT, "印刷体"),
+];
+const ALIGNMENTS: [(TextAlign, &str); 3] = [
+    (TextAlign::Left, "左对齐"),
+    (TextAlign::Center, "居中"),
+    (TextAlign::Right, "右对齐"),
+];
+const ROUGHNESS_OPTIONS: [(f32, &str); 3] = [(0.0, "规整"), (1.0, "略抖"), (2.0, "手绘")];
+const LINE_TYPES: [(LineType, &str); 2] =
+    [(LineType::Straight, "直线"), (LineType::Curved, "曲线")];
+
+/// The item a single-choice `ToggleGroup` settled on. The kit reports a
+/// click on the checked item as "nothing checked"; for a row where one
+/// choice is always in force that is no change, so it reads as none.
+fn picked(next: &[bool]) -> Option<usize> {
+    next.iter().position(|&checked| checked)
+}
+
+/// What a fill style is called, for its toggle's tooltip.
+fn fill_style_name(fs: FillStyle) -> &'static str {
+    match fs {
+        FillStyle::Hachure => "排线填充",
+        FillStyle::Dense => "密排填充",
+        FillStyle::Solid => "实心填充",
+        FillStyle::Watercolor => "水彩填充",
+        FillStyle::Gradient => "渐变填充",
+    }
+}
+
+/// What a brush does, for its toggle's tooltip.
+fn brush_hint(br: Option<Brush>) -> &'static str {
+    match br {
+        None | Some(Brush::Ink) => "钢笔：实心墨迹",
+        Some(Brush::Pencil) => "铅笔：颗粒细线",
+        Some(Brush::DryBrush) => "飞白：断续干笔",
+    }
+}
+
+/// The glyph a font size or font family toggle shows: "A" / "Aa" drawn at
+/// that size, in that font — the glyph is the preview.
+fn option_glyph(glyph_px: f32, text: &'static str, font_family: Option<&'static str>) -> Div {
+    div()
         .text_size(px(glyph_px))
         .line_height(px(glyph_px + 4.0))
-        .child(text);
-    if let Some(family) = font_family {
-        glyph = glyph.font_family(family);
-    }
-    let mut b = div()
-        .id(id)
-        .flex()
-        .items_center()
-        .justify_center()
-        .size_7()
-        .rounded_md()
-        .cursor_pointer()
-        .text_color(if active {
-            theme.accent_foreground
-        } else {
-            theme.foreground
-        })
-        .child(glyph);
-    if active {
-        b = b.bg(theme.accent);
-    } else {
-        b = b.hover(|s| s.bg(theme.muted));
-    }
-    b
+        .when_some(font_family, |glyph, family| glyph.font_family(family))
+        .child(text)
+}
+
+/// An icon inside a style bar toggle, at the bar's icon size.
+fn option_icon(icon: impl IntoElement) -> Div {
+    div().size(px(crate::icons::S)).child(icon)
 }
 
 /// A toolbar button's hover tooltip. With the action the button stands for it
@@ -7529,12 +7646,6 @@ fn upd_trace(msg: impl std::fmt::Display) {
             .unwrap_or(0);
         eprintln!("[updater {ts}] {msg}");
     }
-}
-
-/// A horizontal separator for the context menu.
-fn menu_separator(cx: &App) -> Div {
-    let theme = crate::theme::chrome(cx);
-    div().h(px(1.0)).w_full().bg(theme.border)
 }
 
 // --- Windows in-app title bar --------------------------------------------
@@ -7753,7 +7864,7 @@ fn window_control_button(
     hover_fg: impl Into<Hsla>,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     cx: &App,
-) -> Stateful<Div> {
+) -> impl IntoElement {
     let theme = crate::theme::chrome(cx);
     let hover_bg = hover_bg.into();
     let hover_fg = hover_fg.into();
@@ -7769,6 +7880,7 @@ fn window_control_button(
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(on_click)
         .child(Icon::new(icon))
+        .test_support()
 }
 
 /// Group stored sessions by their bound board (workspace-relative path) for
@@ -7876,70 +7988,6 @@ fn explorer_action_button(
         .on_click(move |_, window, cx| view.update(cx, |this, cx| on_click(this, window, cx)))
 }
 
-/// One row of the right-click context menu: an optional leading icon, a
-/// label, an optional right-aligned shortcut hint, and a disabled state.
-/// Disabled rows are greyed and don't register a click / hover.
-fn context_menu_row(
-    id: impl Into<gpui::ElementId>,
-    icon: Option<IconName>,
-    label: SharedString,
-    shortcut: Option<SharedString>,
-    enabled: bool,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    cx: &App,
-) -> Stateful<Div> {
-    let theme = crate::theme::chrome(cx);
-    let label_color = if enabled {
-        theme.foreground
-    } else {
-        theme.muted_foreground
-    };
-    let icon_color = if enabled {
-        theme.foreground
-    } else {
-        theme.muted_foreground
-    };
-    let shortcut_color = if enabled {
-        theme.muted_foreground
-    } else {
-        theme.border
-    };
-    let mut row = div()
-        .id(id)
-        .h_7()
-        .px_2()
-        .rounded_md()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap_2()
-        .text_sm()
-        .text_color(label_color);
-    if enabled {
-        row = row
-            .cursor_pointer()
-            .hover(|s| s.bg(theme.muted))
-            .on_click(on_click);
-    }
-    // Fixed-width icon column keeps labels aligned whether or not a row has
-    // an icon.
-    let mut icon_col = div()
-        .w(px(16.0))
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_color(icon_color);
-    if let Some(name) = icon {
-        icon_col = icon_col.child(Icon::new(name));
-    }
-    row = row.child(icon_col);
-    row = row.child(div().flex_1().child(label));
-    if let Some(sc) = shortcut {
-        row = row.child(div().text_xs().text_color(shortcut_color).child(sc));
-    }
-    row
-}
-
 impl BoardView {
     /// The settings-gear / minimize-or-restore / close button group on the
     /// right of the menu bar. The maximize icon swaps to a restore glyph when
@@ -7970,6 +8018,7 @@ impl BoardView {
                 Some(
                     div()
                         .id("upd-title")
+                        .test_support()
                         .w(px(WIN_BTN_W))
                         .h_full()
                         .flex()
@@ -8043,6 +8092,7 @@ impl BoardView {
         // the click never reaches the canvas.
         let gear = div()
             .id("win-settings")
+            .test_support()
             .w(px(WIN_BTN_W))
             .h_full()
             .flex()
@@ -8738,43 +8788,29 @@ impl BoardView {
         // 填充样式只对有可填充内部的形状生效。开放折线（线/箭头/笔迹）
         // 渲染不出任何填充，与背景色行同条件隐藏，避免「点了没反应」。
         if show_background {
-            let mut fs_row = div().flex().flex_row().gap_1();
+            let mut group = ToggleGroup::new("fill-style").single().outline().gap_1();
             let active_fill = self.selection_fill_style().unwrap_or(self.style.fill_style);
-            for (ix, (label, fs)) in [
-                ("纹", crate::scene::FillStyle::Hachure),
-                ("密", crate::scene::FillStyle::Dense),
-                ("实", crate::scene::FillStyle::Solid),
-                ("彩", crate::scene::FillStyle::Watercolor),
-                ("渐", crate::scene::FillStyle::Gradient),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let weak = weak.clone();
-                let active = active_fill == fs;
-                fs_row = fs_row.child(
-                    div()
-                        .id(gpui::ElementId::named_usize("fill-style", ix))
-                        .size_5()
-                        .rounded_sm()
-                        .border_1()
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_xs()
-                        .child(label)
-                        .when(active, |d| d.border_color(rgb(SELECTION_COLOR)).border_2())
-                        .when(!active, |d| d.border_color(theme.border))
-                        .on_click(move |_, _, cx| {
-                            weak.update(cx, |this, cx| {
-                                this.apply_style_to_selection(|s| apply_fill_style(s, fs), cx)
-                            })
-                            .ok();
-                        }),
+            for (ix, (label, fs)) in FILL_STYLES.into_iter().enumerate() {
+                group = group.child(
+                    Toggle::new(gpui::ElementId::named_usize("fill-style", ix))
+                        .xsmall()
+                        .label(label)
+                        .tooltip(fill_style_name(fs))
+                        .checked(active_fill == fs),
                 );
             }
-            bar = bar.child(fs_row);
+            bar = bar.child(group.on_click({
+                let weak = weak.clone();
+                move |next, _, cx| {
+                    if let Some(ix) = picked(next) {
+                        let fs = FILL_STYLES[ix].1;
+                        weak.update(cx, |this, cx| {
+                            this.apply_style_to_selection(|s| apply_fill_style(s, fs), cx)
+                        })
+                        .ok();
+                    }
+                }
+            }));
         }
 
         // 笔刷（钢笔/铅笔/飞白）只作用于手绘笔迹（Freedraw）：钢笔 =
@@ -8788,41 +8824,29 @@ impl BoardView {
                     .is_some_and(|e| matches!(e.kind, ElementKind::Freedraw { .. }))
             });
         if matches!(self.tool, ActiveTool::Pen) || stroke_sel {
-            let mut br_row = div().flex().flex_row().gap_1();
-            for (ix, (label, br)) in [
-                ("钢笔", None),
-                ("铅笔", Some(crate::scene::Brush::Pencil)),
-                ("飞白", Some(crate::scene::Brush::DryBrush)),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let weak = weak.clone();
-                let active = self.style.brush == br;
-                br_row = br_row.child(
-                    div()
-                        .id(gpui::ElementId::named_usize("brush", ix))
+            let mut group = ToggleGroup::new("brush").single().outline().gap_1();
+            for (ix, (label, br)) in BRUSHES.into_iter().enumerate() {
+                group = group.child(
+                    Toggle::new(gpui::ElementId::named_usize("brush", ix))
+                        .xsmall()
                         .px_1p5()
-                        .h_5()
-                        .rounded_sm()
-                        .border_1()
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_xs()
-                        .child(label)
-                        .when(active, |d| d.border_color(rgb(SELECTION_COLOR)).border_2())
-                        .when(!active, |d| d.border_color(theme.border))
-                        .on_click(move |_, _, cx| {
-                            weak.update(cx, |this, cx| {
-                                this.apply_style_to_selection(|s| s.brush = br, cx)
-                            })
-                            .ok();
-                        }),
+                        .label(label)
+                        .tooltip(brush_hint(br))
+                        .checked(self.style.brush == br),
                 );
             }
-            bar = bar.child(br_row);
+            bar = bar.child(group.on_click({
+                let weak = weak.clone();
+                move |next, _, cx| {
+                    if let Some(ix) = picked(next) {
+                        let br = BRUSHES[ix].1;
+                        weak.update(cx, |this, cx| {
+                            this.apply_style_to_selection(|s| s.brush = br, cx)
+                        })
+                        .ok();
+                    }
+                }
+            }));
         }
 
         // 位图画布笔刷（水彩/钢笔/飞白）：像素级笔刷，只作用于画进
@@ -8836,42 +8860,34 @@ impl BoardView {
                     .is_some_and(|e| matches!(e.kind, ElementKind::Canvas { .. }))
             });
         if canvas_sel {
-            let mut cbr_row = div().flex().flex_row().gap_1();
-            for (ix, (label, br)) in [
-                ("水彩", crate::scene::CanvasBrush::Watercolor),
-                ("钢笔", crate::scene::CanvasBrush::Ink),
-                ("飞白", crate::scene::CanvasBrush::DryBrush),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let weak = weak.clone();
-                let active = self.canvas_brush == br;
-                cbr_row = cbr_row.child(
-                    div()
-                        .id(gpui::ElementId::named_usize("canvas-brush", ix))
+            let mut group = ToggleGroup::new("canvas-brush").single().outline().gap_1();
+            for (ix, (label, br)) in CANVAS_BRUSHES.into_iter().enumerate() {
+                group = group.child(
+                    Toggle::new(gpui::ElementId::named_usize("canvas-brush", ix))
+                        .xsmall()
                         .px_1p5()
-                        .h_5()
-                        .rounded_sm()
-                        .border_1()
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_xs()
-                        .child(label)
-                        .when(active, |d| d.border_color(rgb(SELECTION_COLOR)).border_2())
-                        .when(!active, |d| d.border_color(theme.border))
-                        .on_click(move |_, _, cx| {
-                            weak.update(cx, |this, cx| {
-                                this.canvas_brush = br;
-                                cx.notify();
-                            })
-                            .ok();
-                        }),
+                        .label(label)
+                        .tooltip(match br {
+                            CanvasBrush::Watercolor => "水彩：分层晕染",
+                            CanvasBrush::Ink => "钢笔：实心墨迹",
+                            CanvasBrush::DryBrush => "飞白：断续干笔",
+                        })
+                        .checked(self.canvas_brush == br),
                 );
             }
-            bar = bar.child(cbr_row);
+            bar = bar.child(group.on_click({
+                let weak = weak.clone();
+                move |next, _, cx| {
+                    if let Some(ix) = picked(next) {
+                        let br = CANVAS_BRUSHES[ix].1;
+                        weak.update(cx, |this, cx| {
+                            this.canvas_brush = br;
+                            cx.notify();
+                        })
+                        .ok();
+                    }
+                }
+            }));
         }
 
         // Text options: font size presets + font family + alignment, shown
@@ -8904,27 +8920,27 @@ impl BoardView {
                         .unwrap_or(std::cmp::Ordering::Equal)
                 })
                 .unwrap_or(self.text_font_size);
-            let mut row = div().flex().flex_row().gap_1();
+            let mut group = ToggleGroup::new("fs").single().gap_1();
             for (ix, (size, glyph_px)) in TEXT_SIZES.iter().enumerate() {
-                let weak = weak.clone();
-                let size = *size;
                 let active = (size - nearest_size).abs() < 1e-6;
-                row = row.child(
-                    glyph_button(
-                        gpui::ElementId::named_usize("fs", ix),
-                        active,
-                        *glyph_px,
-                        "A",
-                        None,
-                        cx,
-                    )
-                    .on_click(move |_, _, cx| {
-                        weak.update(cx, |this, cx| this.apply_style_to_text(|fs| *fs = size, cx))
-                            .ok();
-                    }),
+                group = group.child(
+                    Toggle::new(gpui::ElementId::named_usize("fs", ix))
+                        .small()
+                        .tooltip(format!("字号 {size}"))
+                        .checked(active)
+                        .child(option_glyph(*glyph_px, "A", None)),
                 );
             }
-            bar = bar.child(row);
+            bar = bar.child(group.on_click({
+                let weak = weak.clone();
+                move |next, _, cx| {
+                    if let Some(ix) = picked(next) {
+                        let size = TEXT_SIZES[ix].0;
+                        weak.update(cx, |this, cx| this.apply_style_to_text(|fs| *fs = size, cx))
+                            .ok();
+                    }
+                }
+            }));
 
             // Font family: handwritten vs regular, each button previewed in
             // its own font.
@@ -8938,30 +8954,27 @@ impl BoardView {
                         .any(|e| e.font_family() == family)
                 }
             };
-            let mut row = div().flex().flex_row().gap_1();
-            for (ix, family) in [crate::render::HANDWRITTEN_FONT, crate::render::SYSTEM_FONT]
-                .iter()
-                .enumerate()
-            {
-                let weak = weak.clone();
-                let family = *family;
+            let mut group = ToggleGroup::new("ff").single().gap_1();
+            for (ix, (family, hint)) in FONT_FAMILIES.into_iter().enumerate() {
                 let active = family_active(family);
-                row = row.child(
-                    glyph_button(
-                        gpui::ElementId::named_usize("ff", ix),
-                        active,
-                        15.0,
-                        "Aa",
-                        Some(family),
-                        cx,
-                    )
-                    .on_click(move |_, _, cx| {
-                        weak.update(cx, |this, cx| this.set_text_font(family, cx))
-                            .ok();
-                    }),
+                group = group.child(
+                    Toggle::new(gpui::ElementId::named_usize("ff", ix))
+                        .small()
+                        .tooltip(hint)
+                        .checked(active)
+                        .child(option_glyph(15.0, "Aa", Some(family))),
                 );
             }
-            bar = bar.child(row);
+            bar = bar.child(group.on_click({
+                let weak = weak.clone();
+                move |next, _, cx| {
+                    if let Some(ix) = picked(next) {
+                        let family = FONT_FAMILIES[ix].0;
+                        weak.update(cx, |this, cx| this.set_text_font(family, cx))
+                            .ok();
+                    }
+                }
+            }));
 
             // Alignment: left / center / right.
             let align_active = |a: TextAlign| {
@@ -8974,98 +8987,111 @@ impl BoardView {
                         .any(|e| e.text_align() == a)
                 }
             };
-            let mut row = div().flex().flex_row().gap_1();
-            for (ix, a) in [TextAlign::Left, TextAlign::Center, TextAlign::Right]
-                .iter()
-                .enumerate()
-            {
-                let weak = weak.clone();
-                let a = *a;
+            let mut group = ToggleGroup::new("al").single().gap_1();
+            for (ix, (a, hint)) in ALIGNMENTS.into_iter().enumerate() {
                 let active = align_active(a);
-                row = row.child(
-                    bar_icon_button(
-                        gpui::ElementId::named_usize("al", ix),
-                        active,
-                        ic::align_icon(icon_color(active, cx), a),
-                        cx,
-                    )
-                    .on_click(move |_, _, cx| {
-                        weak.update(cx, |this, cx| this.set_text_align(a, cx)).ok();
-                    }),
+                group = group.child(
+                    Toggle::new(gpui::ElementId::named_usize("al", ix))
+                        .xsmall()
+                        .tooltip(hint)
+                        .checked(active)
+                        .child(option_icon(ic::align_icon(icon_color(active, cx), a))),
                 );
             }
-            bar = bar.child(row);
+            bar = bar.child(group.on_click({
+                let weak = weak.clone();
+                move |next, _, cx| {
+                    if let Some(ix) = picked(next) {
+                        let a = ALIGNMENTS[ix].0;
+                        weak.update(cx, |this, cx| this.set_text_align(a, cx)).ok();
+                    }
+                }
+            }));
         }
 
         // Stroke width (shapes only): three lines of increasing thickness.
         if show_shape_options {
             use crate::icons as ic;
-            let mut row = div().flex().flex_row().gap_1();
+            let mut group = ToggleGroup::new("sw").single().gap_1();
             for (width, px_w) in STROKE_WIDTHS {
-                let weak = weak.clone();
                 let active = (self.style.stroke_width - width).abs() < 1e-6;
-                row = row.child(
-                    bar_icon_button(
-                        gpui::ElementId::named_usize("sw", width as usize),
-                        active,
-                        ic::stroke_width_icon(icon_color(active, cx), px_w),
-                        cx,
-                    )
-                    .on_click(move |_, _, cx| {
+                group = group.child(
+                    Toggle::new(gpui::ElementId::named_usize("sw", width as usize))
+                        .xsmall()
+                        .tooltip(format!("线宽 {width}"))
+                        .checked(active)
+                        .child(option_icon(ic::stroke_width_icon(
+                            icon_color(active, cx),
+                            px_w,
+                        ))),
+                );
+            }
+            bar = bar.child(group.on_click({
+                let weak = weak.clone();
+                move |next, _, cx| {
+                    if let Some(ix) = picked(next) {
+                        let width = STROKE_WIDTHS[ix].0;
                         weak.update(cx, |this, cx| {
                             this.apply_shape_style(|s| s.stroke_width = width, cx)
                         })
                         .ok();
-                    }),
-                );
-            }
-            bar = bar.child(row);
+                    }
+                }
+            }));
 
             // 笔锋 (ink taper): only for the Pen tool — it controls the
             // variable-width effect on new freehand strokes. Existing tapered
             // strokes keep their baked widths.
             if matches!(self.tool, ActiveTool::Pen) {
-                use crate::icons as ic;
-                let weak = weak.clone();
-                let active = self.pen_taper;
                 bar = bar.child(
-                    bar_icon_button(
-                        gpui::ElementId::named_usize("pt", 0),
-                        active,
-                        ic::taper_icon(icon_color(active, cx)),
-                        cx,
-                    )
-                    .on_click(move |_, _, cx| {
-                        weak.update(cx, |this, cx| {
-                            this.pen_taper = !this.pen_taper;
-                            cx.notify();
-                        })
-                        .ok();
-                    }),
+                    Toggle::new(gpui::ElementId::named_usize("pt", 0))
+                        .xsmall()
+                        .tooltip("笔锋：起收笔变细")
+                        .checked(self.pen_taper)
+                        .child(option_icon(ic::taper_icon(icon_color(self.pen_taper, cx))))
+                        .on_click({
+                            let weak = weak.clone();
+                            move |on, _, cx| {
+                                weak.update(cx, |this, cx| {
+                                    this.pen_taper = *on;
+                                    cx.notify();
+                                })
+                                .ok();
+                            }
+                        }),
                 );
             }
 
             // Roughness (shapes only): three lines of increasing wobble.
-            let mut row = div().flex().flex_row().gap_1();
-            for roughness in ROUGHNESSES {
-                let weak = weak.clone();
+            let mut group = ToggleGroup::new("rg").single().gap_1();
+            for (roughness, hint) in ROUGHNESS_OPTIONS {
                 let active = (self.style.roughness - roughness).abs() < 1e-6;
-                row = row.child(
-                    bar_icon_button(
-                        gpui::ElementId::named_usize("rg", roughness.to_bits() as usize),
-                        active,
-                        ic::roughness_icon(icon_color(active, cx), roughness),
-                        cx,
-                    )
-                    .on_click(move |_, _, cx| {
+                group = group.child(
+                    Toggle::new(gpui::ElementId::named_usize(
+                        "rg",
+                        roughness.to_bits() as usize,
+                    ))
+                    .xsmall()
+                    .tooltip(hint)
+                    .checked(active)
+                    .child(option_icon(ic::roughness_icon(
+                        icon_color(active, cx),
+                        roughness,
+                    ))),
+                );
+            }
+            bar = bar.child(group.on_click({
+                let weak = weak.clone();
+                move |next, _, cx| {
+                    if let Some(ix) = picked(next) {
+                        let roughness = ROUGHNESS_OPTIONS[ix].0;
                         weak.update(cx, |this, cx| {
                             this.apply_shape_style(|s| s.roughness = roughness, cx)
                         })
                         .ok();
-                    }),
-                );
-            }
-            bar = bar.child(row);
+                    }
+                }
+            }));
         }
 
         // Line type (straight/curved): only in linear contexts — the
@@ -9088,29 +9114,29 @@ impl BoardView {
                 .find(|e| matches!(e.kind, ElementKind::Line { .. } | ElementKind::Arrow { .. }))
                 .map(|e| e.style.line_type)
                 .unwrap_or(self.style.line_type);
-            let mut row = div().flex().flex_row().gap_1();
-            for (ix, lt) in [LineType::Straight, LineType::Curved]
-                .into_iter()
-                .enumerate()
-            {
-                let weak = weak.clone();
+            let mut group = ToggleGroup::new("lt").single().gap_1();
+            for (ix, (lt, hint)) in LINE_TYPES.into_iter().enumerate() {
                 let active = current == lt;
-                row = row.child(
-                    bar_icon_button(
-                        gpui::ElementId::named_usize("lt", ix),
-                        active,
-                        ic::line_type_icon(icon_color(active, cx), lt),
-                        cx,
-                    )
-                    .on_click(move |_, _, cx| {
+                group = group.child(
+                    Toggle::new(gpui::ElementId::named_usize("lt", ix))
+                        .xsmall()
+                        .tooltip(hint)
+                        .checked(active)
+                        .child(option_icon(ic::line_type_icon(icon_color(active, cx), lt))),
+                );
+            }
+            bar = bar.child(group.on_click({
+                let weak = weak.clone();
+                move |next, _, cx| {
+                    if let Some(ix) = picked(next) {
+                        let lt = LINE_TYPES[ix].0;
                         weak.update(cx, |this, cx| {
                             this.apply_shape_style(|s| s.line_type = lt, cx)
                         })
                         .ok();
-                    }),
-                );
-            }
-            bar = bar.child(row);
+                    }
+                }
+            }));
         }
 
         let wrapper = div()
@@ -9225,160 +9251,70 @@ impl BoardView {
         card.into_any_element()
     }
 
-    /// The right-click context menu: layer ops (front/forward/backward/back),
-    /// delete, and a contextual "delete vertex" when right-clicked on a vertex
-    /// handle of a selected line/arrow. Dismissed by `on_mouse_down_out`
-    /// (any click outside the card), Esc, or picking an item.
-    fn render_context_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let theme = crate::theme::chrome(cx);
-        let cm = self.context_menu.as_ref()?;
-        let weak = cx.weak_entity();
-        let ids = self.selection.clone();
-
-        // Clamp the menu inside the window so it never overflows the edge.
-        let menu_w = px(190.0);
-        let menu_h = px(260.0);
-        let win = self.canvas_bounds.size;
-        let left = if cm.position.x + menu_w > win.width {
-            (win.width - menu_w).max(px(0.0))
-        } else {
-            cm.position.x
-        };
-        let top = if cm.position.y + menu_h > win.height {
-            (win.height - menu_h).max(px(0.0))
-        } else {
-            cm.position.y
-        };
-
-        let mut card = div()
-            .id("context-menu")
-            .absolute()
-            .left(left)
-            .top(top)
-            .min_w(menu_w)
-            .bg(theme.popover)
-            .border_1()
-            .border_color(theme.border)
-            .rounded_md()
-            .shadow_lg()
-            .p_1()
-            .flex()
-            .flex_col()
-            .gap_0p5()
-            // Clicks on the menu itself don't bubble to the canvas (so a
-            // right-click on the menu doesn't reopen it, and a left-click on
-            // an item doesn't also select/marquee on the canvas).
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-            // Any mouse-down outside the card closes the menu (click-away).
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                this.context_menu = None;
-                cx.notify();
-            }));
-
-        // Contextual: delete the vertex under the cursor (selected line/arrow).
-        if let Some(idx) = cm.vertex {
-            let weak = weak.clone();
-            card = card.child(context_menu_row(
-                "cm-vertex",
-                None,
-                "删除顶点".into(),
-                None,
-                true,
-                move |_, _, cx| {
-                    let _ = weak.update(cx, |b, cx| b.delete_vertex(idx, cx));
-                },
-                cx,
-            ));
-            card = card.child(menu_separator(cx));
-        }
-
-        // Layer ops. Disabled (greyed, non-interactive) when the move can't apply.
-        let layer_ops: [(LayerOp, &str, IconName, &str); 4] = [
-            (
-                LayerOp::ToFront,
-                "置于顶层",
-                IconName::ArrowUp,
-                "Ctrl+Shift+]",
-            ),
-            (LayerOp::Forward, "上移一层", IconName::ChevronUp, "Ctrl+]"),
-            (
-                LayerOp::Backward,
-                "下移一层",
-                IconName::ChevronDown,
-                "Ctrl+[",
-            ),
-            (
-                LayerOp::ToBack,
-                "置于底层",
-                IconName::ArrowDown,
-                "Ctrl+Shift+[",
-            ),
-        ];
-        for (i, (op, label, icon, sc)) in layer_ops.into_iter().enumerate() {
-            let enabled = match op {
-                LayerOp::ToFront => self.scene.can_front(&ids),
-                LayerOp::ToBack => self.scene.can_back(&ids),
-                LayerOp::Forward => self.scene.can_forward(&ids),
-                LayerOp::Backward => self.scene.can_backward(&ids),
-            };
-            let weak = weak.clone();
-            card = card.child(context_menu_row(
-                gpui::ElementId::named_usize("cm-layer", i),
-                Some(icon),
-                label.into(),
-                Some(sc.into()),
-                enabled,
-                move |_, _, cx| {
-                    let _ = weak.update(cx, |b, cx| b.reorder_layers(op, cx));
-                },
-                cx,
-            ));
-        }
-
-        card = card.child(menu_separator(cx));
-
-        // Delete selection.
-        let weak = weak.clone();
-        card = card.child(context_menu_row(
-            "cm-delete",
-            Some(IconName::Delete),
-            "删除".into(),
-            Some("Delete".into()),
-            !ids.is_empty(),
-            move |_, _, cx| {
-                let _ = weak.update(cx, |b, cx| {
-                    b.delete_selection(cx);
-                    b.context_menu = None;
-                });
-            },
-            cx,
-        ));
-
-        Some(card.into_any_element())
+    /// The right-click menu's layer: the kit `PopupMenu` anchored at the
+    /// cursor, over a shield that keeps a wheel turn from zooming the canvas
+    /// behind it. A click outside the menu closes it and still lands on what
+    /// it was aimed at.
+    fn render_context_menu(&self, window: &Window) -> Option<AnyElement> {
+        let menu = self.context_menu_view.clone()?;
+        let position = self.context_menu.as_ref()?.position;
+        Some(
+            deferred(
+                anchored()
+                    .child(
+                        div()
+                            .w(window.bounds().size.width)
+                            .h(window.bounds().size.height)
+                            .on_scroll(|_, _, cx| cx.stop_propagation()),
+                    )
+                    .child(
+                        anchored()
+                            .position(position)
+                            .snap_to_window_with_margin(px(8.))
+                            .child(menu),
+                    ),
+            )
+            .with_priority(gpui_base::POPUP_PRIORITY)
+            .into_any_element(),
+        )
     }
 
     /// The Windows title strip: the in-app menu bar on the left, caption
-    /// buttons on the right.
+    /// buttons on the right, on the kit's `TitleBar` frame.
     ///
     /// The strip itself is the window-drag surface. Because the window is
-    /// opened with `appears_transparent: true`, the OS draws no caption area,
-    /// so dragging is synthesized from non-client `HTCAPTION` clicks.
+    /// opened with `appears_transparent: true`, the OS draws no caption area.
     /// `AppMenuBar`'s menu buttons call `prevent_default` + `stop_propagation`
     /// on mouse-down, so clicking a menu never starts a drag while the space
     /// around the menus still does.
-    fn render_title_bar(&self, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn render_title_bar(&self, window: &Window, cx: &mut Context<Self>) -> TitleBar {
         let theme = crate::theme::chrome(cx);
+        TitleBar::new()
+            // The caption buttons are ours (`window_controls`): the kit's go
+            // through the non-client hit test, which the board's root
+            // mouse-down pre-empts, so they would never fire.
+            .window_controls(false)
+            .h(px(MENU_BAR_HEIGHT))
+            // The menu bar starts at the window's edge, as it always has,
+            // not at the kit's inset.
+            .pl_0()
+            .bg(theme.popover)
+            .border_color(theme.border)
+            .child(self.title_bar_content(window, cx))
+    }
+
+    /// What the title bar carries, and the drag itself. The kit bar moves the
+    /// window through the OS move loop; that loop is off-limits here (see
+    /// `platform::begin_window_drag`), so this child takes the press before
+    /// the bar's own handlers see it and moves the window by hand.
+    fn title_bar_content(&self, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
         div()
             .id("app-title-bar")
+            .flex_1()
+            .h_full()
             .flex()
             .flex_row()
             .items_center()
-            .h(px(MENU_BAR_HEIGHT))
-            .flex_shrink_0()
-            .border_b_1()
-            .border_color(theme.border)
-            .bg(theme.popover)
             // The bar inherits the canvas tool cursor (crosshair/ibeam/...)
             // from the board's outer div otherwise; force the normal arrow.
             .cursor(CursorStyle::Arrow)
@@ -9400,6 +9336,14 @@ impl BoardView {
             .on_mouse_up(MouseButton::Left, |_, window, cx| {
                 crate::platform::end_window_drag(window);
                 cx.stop_propagation();
+            })
+            // A double-click on the bar's empty space toggles maximize. The
+            // menu and caption buttons stop their own mouse-down, so a press
+            // on one of them never becomes a click here.
+            .on_click(|event, window, _| {
+                if event.click_count() >= 2 {
+                    crate::platform::toggle_maximize(window);
+                }
             })
             // `AppMenuBar` renders `size_full()`, so it needs a flex slot; the
             // caption buttons stay pinned to the right.
