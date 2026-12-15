@@ -29,10 +29,16 @@ use crate::tools::{ActiveTool, DragState, PointTarget};
 use crate::workspace::{self, Workspace};
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::kbd::Kbd;
 use gpui_component::menu::AppMenuBar;
 use gpui_component::notification::Notification;
+use gpui_component::popover::Popover;
 use gpui_component::progress::Progress;
+use gpui_component::separator::Separator;
+use gpui_component::toolbar::Toolbar;
+use gpui_component::v_flex;
 use gpui_component::ActiveTheme;
+use gpui_component::Selectable;
 use gpui_component::{Icon, IconName, Sizable, WindowExt};
 // Registers a hand-rolled element (one with an id) so the UI driver can find
 // it. The kit's own controls register themselves.
@@ -7279,7 +7285,6 @@ impl Render for BoardView {
                             .children(self.render_context_menu(cx))
                             .when(self.explorer_open, |d| d.child(self.render_explorer(cx)))
                             .children(self.ai_panel.clone())
-                            .children(self.render_toolbar_more(cx))
                             // Settings page paints above every other chrome
                             // (AI panel included) — it's a full-area page.
                             .when(self.settings_open, |d| d.child(self.settings_page.clone()))
@@ -7327,17 +7332,38 @@ const ROUGHNESSES: [f32; 3] = [0.0, 1.0, 2.0];
 /// The button icon is an "A" drawn at increasing sizes, Excalidraw-style.
 const TEXT_SIZES: [(f64, f32); 4] = [(16.0, 10.0), (24.0, 13.0), (36.0, 16.0), (56.0, 19.0)];
 
-fn bar_container(cx: &App) -> Div {
+/// The floating surface every bar sits on: the kit `Toolbar` — it sizes the
+/// buttons, moves keyboard focus along them with the arrow keys and announces
+/// the group as a toolbar — styled as the board's translucent card. The canvas
+/// shows through faintly so the floating chrome reads as part of the board
+/// instead of stickers on it. Theme-aware in both light and dark modes.
+fn floating_toolbar(id: &'static str, cx: &App) -> Toolbar {
+    let theme = cx.theme();
+    Toolbar::new(id)
+        // The buttons at their full height: the toolbar's default size shrinks
+        // them to 24 px, too small a target for the tools. The minimum height,
+        // padding and gap stay at the tight layout the board's bars have always
+        // had.
+        .with_size(gpui_component::Size::Medium)
+        .min_h_8()
+        .p_1()
+        .gap_1()
+        .bg(theme.popover.opacity(0.7))
+        .border_1()
+        .border_color(theme.border.opacity(0.6))
+        .rounded_lg()
+        .shadow_lg()
+}
+
+/// The bars' translucent card as a plain container, for chrome that is not a
+/// toolbar: the style bar's stack of rows. Presses on it stay off the canvas.
+fn floating_card(cx: &App) -> Div {
     let theme = cx.theme();
     div()
         .flex()
-        .flex_row()
         .items_center()
         .gap_1()
         .p_1()
-        // Translucent surface: the canvas shows through faintly so the
-        // floating chrome reads as part of the board instead of stickers
-        // on it. Theme-aware in both light and dark modes.
         .bg(theme.popover.opacity(0.7))
         .border_1()
         .border_color(theme.border.opacity(0.6))
@@ -7346,25 +7372,19 @@ fn bar_container(cx: &App) -> Div {
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
 }
 
-fn bar_button(label: &'static str, active: bool, cx: &App) -> Stateful<Div> {
-    let theme = cx.theme();
-    let mut b = div()
-        .id(label)
-        .flex()
-        .items_center()
-        .justify_center()
-        .h_7()
-        .px_1()
-        .rounded_md()
-        .text_sm()
-        .cursor_pointer()
-        .child(label);
-    if active {
-        b = b.bg(theme.accent).text_color(theme.accent_foreground);
-    } else {
-        b = b.hover(|s| s.bg(theme.muted));
-    }
-    b
+/// Keeps a mouse press on a bar from reaching the canvas beneath it, where the
+/// board's own mouse-down handler would start a canvas action. The kit
+/// `Toolbar` takes no event handlers, so the shield is the div around it.
+fn shielded(bar: impl IntoElement) -> Div {
+    div()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(bar)
+}
+
+/// A compact text button for the bars, beside the icon buttons: the kit
+/// `Button`, ghost like them.
+fn bar_text_button(id: impl Into<gpui::ElementId>, label: &'static str) -> Button {
+    Button::new(id).compact().ghost().px_2().child(label)
 }
 
 /// A square button whose icon is a text glyph (e.g. "A" / "Aa") drawn at a
@@ -7408,34 +7428,16 @@ fn glyph_button(
     b
 }
 
-/// A square icon button for the toolbar. `id` must be unique. `icon_child` is
-/// rendered inside a 20×20 box so vector icons fill the button.
-/// Toolbar hover-tooltip helper: defers to the kit `Tooltip` attached by
-/// `Button::tooltip`, so placement, show delay and viewport clamping are the
-/// component library's job instead of the board's.
-trait ToolbarTooltip: Sized {
-    fn with_toolbar_tooltip(
-        self,
-        weak: &WeakEntity<BoardView>,
-        label: &str,
-        key: Option<&str>,
-    ) -> Self;
-}
-
-impl ToolbarTooltip for Button {
-    fn with_toolbar_tooltip(
-        self,
-        _weak: &WeakEntity<BoardView>,
-        label: &str,
-        key: Option<&str>,
-    ) -> Self {
-        // The kit's text tooltip has no key-badge slot, so the shortcut is
-        // appended to the label text.
-        let text = match key {
-            Some(key) => format!("{label}  {key}"),
-            None => label.to_string(),
-        };
-        self.tooltip(SharedString::from(text))
+/// A toolbar button's hover tooltip. With the action the button stands for it
+/// goes through the kit, which draws the shortcut as a key badge looked up
+/// from the action's real key binding — placement, show delay and clamping
+/// are the component library's job. A button without an action gets its label.
+fn toolbar_tooltip(button: Button, spec: &ToolBarButton) -> Button {
+    match spec.binding {
+        Some(binding) => {
+            button.tooltip_with_action(spec.label, binding.action, Some(binding.context))
+        }
+        None => button.tooltip(SharedString::from(spec.label)),
     }
 }
 
@@ -7451,7 +7453,8 @@ fn bar_icon_button(
     let button = Button::new(id)
         .compact()
         .child(div().size(px(crate::icons::S)).child(icon_child))
-        .ghost();
+        .ghost()
+        .aria_selected(active);
     if active {
         // A quiet accent tint rather than the kit's saturated `.primary()` fill:
         // the toolbar can show several "on" buttons at once (explorer toggle plus
@@ -7462,6 +7465,19 @@ fn bar_icon_button(
     } else {
         button
     }
+}
+
+/// One toolbar button, ready for the bar: its glyph, tooltip and selection state.
+fn toolbar_button(spec: &ToolBarButton, cx: &App) -> Button {
+    toolbar_tooltip(
+        bar_icon_button(
+            spec.id.clone(),
+            spec.active,
+            (spec.icon)(icon_color(spec.active, cx)),
+            cx,
+        ),
+        spec,
+    )
 }
 
 /// Icon color: accent when active, foreground otherwise.
@@ -7520,29 +7536,44 @@ fn visible_rect(vp: Bounds<Pixels>) -> (f32, f32, f32, f32) {
 }
 
 /// One button of the top toolbar, as `BoardView::toolbar_buttons` lists them.
+#[derive(Clone)]
 struct ToolBarButton {
     id: gpui::ElementId,
     /// Tooltip text; on the 「更多」 popover it is the row's label.
     label: &'static str,
-    key: Option<&'static str>,
     active: bool,
     /// A divider stands between this button and the one before it.
     sep_before: bool,
     icon: fn(Hsla) -> gpui::AnyElement,
+    /// The action the button stands for, when it has one. Its tooltip then
+    /// shows the shortcut read from the action's real key binding.
+    binding: Option<ToolBarBinding>,
     action: Rc<dyn Fn(&mut BoardView, &mut Window, &mut Context<BoardView>)>,
+}
+
+/// The key context of the board itself, where the toolbar's bindings live.
+const BOARD_KEYS: &str = "Board";
+
+/// The action a toolbar button stands for, and the key context its bindings
+/// live in.
+#[derive(Clone, Copy)]
+struct ToolBarBinding {
+    action: &'static dyn gpui::Action,
+    context: &'static str,
 }
 
 /// The toolbar's `top_3` below the menu bar.
 const TOOLBAR_TOP: f32 = 12.0;
-/// How tall the toolbar is: `bar_container`'s `p_1` around its 32 px buttons.
-const BAR_HEIGHT: f32 = 40.0;
-/// Width of one `bar_icon_button`.
+/// How tall the bars are: `floating_toolbar`'s `p_1` and 1 px borders around
+/// its 32 px rows.
+const BAR_HEIGHT: f32 = 42.0;
+/// Width of one `bar_icon_button` on a bar.
 const BAR_BUTTON_W: f32 = 36.0;
-/// `bar_container`'s `gap_1`, between two of its children.
+/// `floating_toolbar`'s `gap_1`, between two of its children.
 const BAR_GAP: f32 = 4.0;
 /// A `bar_divider`: its 1 px line and its `mx_1`.
 const BAR_DIVIDER_W: f32 = 9.0;
-/// `bar_container`'s `p_1`, on both sides.
+/// `floating_toolbar`'s `p_1`, on both sides.
 const BAR_PADDING: f32 = 8.0;
 /// Air the toolbar keeps to the side panels when it has to be cut short.
 const BAR_MARGIN: f32 = 8.0;
@@ -7572,10 +7603,10 @@ fn place_toasts(panel: f32, cx: &mut App) {
     margins.right = right;
 }
 
-/// The vertical divider between two groups of toolbar buttons.
-fn bar_divider(cx: &App) -> Div {
-    let theme = crate::theme::chrome(cx);
-    div().w(px(1.0)).h_5().bg(theme.border).mx_1()
+/// The vertical divider between two groups of toolbar buttons: the kit
+/// `Separator`, at the height and margins `BAR_DIVIDER_W` assumes.
+fn bar_divider() -> Separator {
+    Separator::vertical().h_5().mx_1()
 }
 
 /// The width a toolbar takes with `buttons` buttons and `dividers` dividers.
@@ -7617,54 +7648,6 @@ fn toolbar_layout(available: f32, buttons: &[ToolBarButton]) -> (usize, f32) {
     (0, bar_width(1, 0))
 }
 
-/// One row of the toolbar's 「更多」 popover: a button's glyph, label and
-/// shortcut, laid out like the canvas context menu's rows. A row whose button
-/// is on — the current tool — carries the toolbar's accent tint.
-fn toolbar_more_row(
-    id: impl Into<gpui::ElementId>,
-    active: bool,
-    icon: gpui::AnyElement,
-    label: SharedString,
-    shortcut: Option<SharedString>,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    cx: &App,
-) -> Stateful<Div> {
-    let theme = crate::theme::chrome(cx);
-    let mut row = div()
-        .id(id)
-        .h_7()
-        .px_2()
-        .rounded_sm()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap_2()
-        .text_sm()
-        .text_color(theme.foreground)
-        .cursor_pointer()
-        .hover(|style| style.bg(theme.muted))
-        .on_click(on_click);
-    if active {
-        row = row.bg(theme.accent);
-    }
-    row.child(
-        div()
-            .w(px(crate::icons::S))
-            .flex()
-            .justify_center()
-            .child(icon),
-    )
-    .child(div().flex_1().child(label))
-    .when_some(shortcut, |row, key| {
-        row.child(
-            div()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child(key),
-        )
-    })
-}
-
 #[cfg(test)]
 mod toolbar_layout_tests {
     use super::{bar_width, toolbar_layout, BoardView, ToolBarButton};
@@ -7675,7 +7658,7 @@ mod toolbar_layout_tests {
         ToolBarButton {
             id: "test".into(),
             label: "test",
-            key: None,
+            binding: None,
             active: false,
             sep_before,
             icon: |_| div().into_any_element(),
@@ -8170,52 +8153,26 @@ impl BoardView {
         let weak = cx.weak_entity();
         let buttons = self.toolbar_buttons();
         let (keep, _) = toolbar_layout(self.toolbar_available(), &buttons);
-        let mut bar = bar_container(cx);
+        let mut bar = floating_toolbar("board-toolbar", cx);
         for (i, button) in buttons.iter().enumerate() {
             if i == keep {
                 // Everything from here on is in the popover.
                 if i > 0 {
-                    bar = bar.child(bar_divider(cx));
+                    bar = bar.content(bar_divider());
                 }
-                let weak_more = weak.clone();
-                bar = bar.child(
-                    bar_icon_button(
-                        "更多",
-                        self.toolbar_more_open,
-                        Icon::new(gpui_kit_assets::IconName::Ellipsis),
-                        cx,
-                    )
-                    .on_click(move |_, _, cx| {
-                        weak_more
-                            .update(cx, |this, cx| {
-                                this.toolbar_more_open = !this.toolbar_more_open;
-                                cx.notify();
-                            })
-                            .ok();
-                    })
-                    .with_toolbar_tooltip(&weak, "更多", None),
-                );
+                bar = bar.content(self.more_popover(&buttons[keep..], cx));
                 break;
             }
             if i > 0 && button.sep_before {
-                bar = bar.child(bar_divider(cx));
+                bar = bar.content(bar_divider());
             }
             let action = button.action.clone();
             let weak_click = weak.clone();
-            bar = bar.child(
-                bar_icon_button(
-                    button.id.clone(),
-                    button.active,
-                    (button.icon)(icon_color(button.active, cx)),
-                    cx,
-                )
-                .on_click(move |_, window, cx| {
-                    weak_click
-                        .update(cx, |this, cx| action(this, window, cx))
-                        .ok();
-                })
-                .with_toolbar_tooltip(&weak, button.label, button.key),
-            );
+            bar = bar.child(toolbar_button(button, cx).on_click(move |_, window, cx| {
+                weak_click
+                    .update(cx, |this, cx| action(this, window, cx))
+                    .ok();
+            }));
         }
 
         // Center the toolbar over the *canvas* area. When the AI panel (which
@@ -8235,7 +8192,7 @@ impl BoardView {
             .when(!panel_open, |d| d.right_0())
             .flex()
             .justify_center()
-            .child(bar)
+            .child(shielded(bar))
     }
 
     /// The width the toolbar has between the side panels. Unknown (infinite)
@@ -8266,37 +8223,37 @@ impl BoardView {
         let tools: [(
             ActiveTool,
             &'static str,
-            &'static str,
+            &'static dyn gpui::Action,
             fn(Hsla) -> gpui::AnyElement,
         ); 10] = [
-            (ActiveTool::Select, "选择", "V", |c| {
+            (ActiveTool::Select, "选择", &SelectTool, |c| {
                 ic::select(c).into_any_element()
             }),
-            (ActiveTool::Hand, "抓手", "H", |c| {
+            (ActiveTool::Hand, "抓手", &HandTool, |c| {
                 ic::hand(c).into_any_element()
             }),
-            (ActiveTool::Rectangle, "矩形", "R", |c| {
+            (ActiveTool::Rectangle, "矩形", &RectTool, |c| {
                 ic::rectangle(c).into_any_element()
             }),
-            (ActiveTool::Diamond, "菱形", "D", |c| {
+            (ActiveTool::Diamond, "菱形", &DiamondTool, |c| {
                 ic::diamond(c).into_any_element()
             }),
-            (ActiveTool::Ellipse, "椭圆", "O", |c| {
+            (ActiveTool::Ellipse, "椭圆", &EllipseTool, |c| {
                 ic::ellipse(c).into_any_element()
             }),
-            (ActiveTool::Arrow, "箭头", "A", |c| {
+            (ActiveTool::Arrow, "箭头", &ArrowTool, |c| {
                 ic::arrow(c).into_any_element()
             }),
-            (ActiveTool::Line, "直线", "L", |c| {
+            (ActiveTool::Line, "直线", &LineTool, |c| {
                 ic::line(c).into_any_element()
             }),
-            (ActiveTool::Pen, "画笔", "P", |c| {
+            (ActiveTool::Pen, "画笔", &PenTool, |c| {
                 ic::pen(c).into_any_element()
             }),
-            (ActiveTool::Text, "文本", "T", |c| {
+            (ActiveTool::Text, "文本", &TextTool, |c| {
                 ic::text(c).into_any_element()
             }),
-            (ActiveTool::Eraser, "橡皮", "E", |c| {
+            (ActiveTool::Eraser, "橡皮", &EraserTool, |c| {
                 ic::eraser(c).into_any_element()
             }),
         ];
@@ -8307,7 +8264,10 @@ impl BoardView {
         let mut out = vec![ToolBarButton {
             id: "白板".into(),
             label: "目录面板",
-            key: Some("Ctrl+E"),
+            binding: Some(ToolBarBinding {
+                action: &ToggleExplorer,
+                context: BOARD_KEYS,
+            }),
             active: explorer_active,
             sep_before: false,
             icon: |c| ic::explorer(c).into_any_element(),
@@ -8320,7 +8280,7 @@ impl BoardView {
             (self.modifiers.control || self.modifiers.platform) && self.editing.is_none();
         let shift_held = self.modifiers.shift && self.editing.is_none();
         let mut first_tool = true;
-        for (tool, label, key, icon) in tools {
+        for (tool, label, action, icon) in tools {
             // Highlight the tool matching a live gesture: while Ctrl-drag pans
             // (Hand) or Shift-drag sketches (Pen), the current tool is unchanged
             // but those tools should look active. Also highlight on the modifier
@@ -8333,7 +8293,10 @@ impl BoardView {
             out.push(ToolBarButton {
                 id: gpui::ElementId::Name(label.into()),
                 label,
-                key: Some(key),
+                binding: Some(ToolBarBinding {
+                    action,
+                    context: BOARD_KEYS,
+                }),
                 active,
                 // A divider sets the tools off from the explorer toggle.
                 sep_before: std::mem::take(&mut first_tool),
@@ -8346,7 +8309,10 @@ impl BoardView {
         out.push(ToolBarButton {
             id: "图片".into(),
             label: "插入图片",
-            key: Some("Ctrl+I"),
+            binding: Some(ToolBarBinding {
+                action: &InsertImage,
+                context: BOARD_KEYS,
+            }),
             active: false,
             sep_before: false,
             icon: |c| ic::image(c).into_any_element(),
@@ -8356,7 +8322,7 @@ impl BoardView {
         out.push(ToolBarButton {
             id: "画布".into(),
             label: "插入位图画布",
-            key: None,
+            binding: None,
             active: false,
             sep_before: false,
             icon: |c| ic::canvas_board(c).into_any_element(),
@@ -8365,7 +8331,10 @@ impl BoardView {
         out.push(ToolBarButton {
             id: "撤销".into(),
             label: "撤销",
-            key: Some("Ctrl+Z"),
+            binding: Some(ToolBarBinding {
+                action: &Undo,
+                context: BOARD_KEYS,
+            }),
             active: false,
             sep_before: true,
             icon: |c| ic::undo(c).into_any_element(),
@@ -8374,7 +8343,10 @@ impl BoardView {
         out.push(ToolBarButton {
             id: "重做".into(),
             label: "重做",
-            key: Some("Ctrl+Shift+Z"),
+            binding: Some(ToolBarBinding {
+                action: &Redo,
+                context: BOARD_KEYS,
+            }),
             active: false,
             sep_before: false,
             icon: |c| ic::redo(c).into_any_element(),
@@ -8383,7 +8355,10 @@ impl BoardView {
         out.push(ToolBarButton {
             id: "保存".into(),
             label: "保存",
-            key: Some("Ctrl+S"),
+            binding: Some(ToolBarBinding {
+                action: &SaveScene,
+                context: BOARD_KEYS,
+            }),
             active: false,
             sep_before: true,
             icon: |c| ic::save(c).into_any_element(),
@@ -8392,7 +8367,10 @@ impl BoardView {
         out.push(ToolBarButton {
             id: "打开".into(),
             label: "打开场景",
-            key: Some("Ctrl+O"),
+            binding: Some(ToolBarBinding {
+                action: &OpenScene,
+                context: BOARD_KEYS,
+            }),
             active: false,
             sep_before: false,
             icon: |c| ic::open(c).into_any_element(),
@@ -8401,7 +8379,10 @@ impl BoardView {
         out.push(ToolBarButton {
             id: "AI".into(),
             label: "AI无界",
-            key: Some("Ctrl+B"),
+            binding: Some(ToolBarBinding {
+                action: &ToggleAi,
+                context: BOARD_KEYS,
+            }),
             active: self.ai_panel.is_some(),
             sep_before: false,
             icon: |c| ic::ai(c).into_any_element(),
@@ -8410,86 +8391,79 @@ impl BoardView {
         out
     }
 
-    /// The toolbar's 「更多」 popover: the buttons that did not fit on the
-    /// bar. A click-away layer goes under the card; it also swallows the
-    /// mouse-down that dismisses the popover, so the 「更多」 button does not
-    /// reopen it with that same click.
-    fn render_toolbar_more(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        if !self.toolbar_more_open || self.presenting.is_some() {
-            return Vec::new();
-        }
-        let buttons = self.toolbar_buttons();
-        let available = self.toolbar_available();
-        let (keep, bar_width_shown) = toolbar_layout(available, &buttons);
-        if keep >= buttons.len() {
-            return Vec::new();
-        }
-        let theme = crate::theme::chrome(cx);
+    /// The toolbar's 「更多」 popover: the kit `Popover` hanging from the
+    /// 「更多」 button, listing the buttons that did not fit on the bar. Each
+    /// row is a kit `Button` with the button's glyph, label and — read from
+    /// the action's real key binding — its shortcut.
+    fn more_popover(&self, rest: &[ToolBarButton], cx: &mut Context<Self>) -> Popover {
         let weak = cx.weak_entity();
-        let left = if self.explorer_open {
-            Self::EXPLORER_W
-        } else {
-            0.0
-        };
-        // Under the bar's right end, where the 「更多」 button is.
-        let card_left =
-            (left + (available + bar_width_shown) / 2.0 - TOOLBAR_MORE_W).max(left + BAR_MARGIN);
-
-        let mut card = div()
-            .id("toolbar-more")
-            .test_support()
-            .absolute()
-            .top(px(TOOLBAR_TOP + BAR_HEIGHT + 4.0))
-            .left(px(card_left))
-            .w(px(TOOLBAR_MORE_W))
-            .bg(theme.popover)
-            .border_1()
-            .border_color(theme.border)
-            .rounded_md()
-            .shadow_lg()
-            .p_1()
-            .flex()
-            .flex_col()
-            .gap_0p5()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
-        for button in &buttons[keep..] {
-            let action = button.action.clone();
-            let weak_row = weak.clone();
-            card = card.child(toolbar_more_row(
-                SharedString::from(format!("toolbar-more::{}", button.label)),
-                button.active,
-                (button.icon)(icon_color(button.active, cx)),
-                button.label.into(),
-                button.key.map(SharedString::from),
-                move |_, window, cx| {
-                    weak_row
-                        .update(cx, |this, cx| {
-                            this.toolbar_more_open = false;
-                            action(this, window, cx);
-                            cx.notify();
-                        })
-                        .ok();
-                },
-                cx,
-            ));
-        }
-        vec![
-            div()
-                .id("toolbar-more-dismiss")
-                .absolute()
-                .inset_0()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.toolbar_more_open = false;
-                        cx.stop_propagation();
+        let rest: Vec<ToolBarButton> = rest.to_vec();
+        let trigger = bar_icon_button(
+            "更多",
+            self.toolbar_more_open,
+            Icon::new(gpui_kit_assets::IconName::Ellipsis),
+            cx,
+        )
+        .aria_expanded(self.toolbar_more_open)
+        .tooltip("更多");
+        Popover::new("toolbar-more")
+            .trigger(trigger)
+            .anchor(Anchor::TopRight)
+            .offset(px(4.0))
+            .open(self.toolbar_more_open)
+            .on_open_change({
+                let weak = weak.clone();
+                move |open, _, cx| {
+                    weak.update(cx, |this, cx| {
+                        this.toolbar_more_open = *open;
                         cx.notify();
-                    }),
-                )
-                .into_any_element(),
-            card.into_any_element(),
-        ]
+                    })
+                    .ok();
+                }
+            })
+            .content(move |_, window, cx| {
+                let mut rows = v_flex().gap_0p5().p_1().w(px(TOOLBAR_MORE_W));
+                for button in &rest {
+                    let action = button.action.clone();
+                    let weak_row = weak.clone();
+                    let mut row = Button::new(SharedString::from(format!(
+                        "toolbar-more::{}",
+                        button.label
+                    )))
+                    .ghost()
+                    .w_full()
+                    .justify_start()
+                    .gap_2()
+                    .child(
+                        div()
+                            .w(px(crate::icons::S))
+                            .flex()
+                            .justify_center()
+                            .child((button.icon)(icon_color(button.active, cx))),
+                    )
+                    .child(button.label);
+                    if let Some(binding) = button.binding {
+                        if let Some(kbd) =
+                            Kbd::binding_for_action(binding.action, Some(binding.context), window)
+                        {
+                            row = row.child(div().flex_1()).child(kbd);
+                        }
+                    }
+                    if button.active {
+                        row = row.selected(true);
+                    }
+                    rows = rows.child(row.on_click(move |_, window, cx| {
+                        weak_row
+                            .update(cx, |this, cx| {
+                                this.toolbar_more_open = false;
+                                action(this, window, cx);
+                                cx.notify();
+                            })
+                            .ok();
+                    }));
+                }
+                rows
+            })
     }
 
     /// The fill style shared by every selected element, when the selection is
@@ -8578,7 +8552,7 @@ impl BoardView {
             show_shape_options && !(linear_tool && self.selection.is_empty()) && !linear_targets;
         let _ = linear_sel; // used via linear_targets when applicable
 
-        let mut bar = bar_container(cx).flex_col().items_start().gap_2().p_2();
+        let mut bar = floating_card(cx).flex_col().items_start().gap_2().p_2();
 
         // Stroke colors. Leading 无 swatch = no stroke (borderless shapes);
         // hidden for pure-text selections where stroke IS the text color.
@@ -9382,198 +9356,166 @@ impl BoardView {
             _ => "白板",
         };
 
+        let current_texture = self.canvas_texture;
+        let mut bar = floating_toolbar("zoom-bar", cx);
+
+        // Texture picker: a popover like the AI bar's 低/中/高 — the button
+        // toggles it, options pick directly; no cycling through states.
+        let texture_picker = {
+            // No active tint on the button itself — every texture state reads
+            // the same (白板 included).
+            let trigger = Button::new("texture-picker")
+                .compact()
+                .ghost()
+                .px_2()
+                .child(tex_label)
+                .aria_expanded(self.texture_picker_open)
+                .tooltip("画布表面");
+            Popover::new("texture-picker-popover")
+                .trigger(trigger)
+                .anchor(Anchor::BottomLeft)
+                .offset(px(6.0))
+                .open(self.texture_picker_open)
+                .on_open_change({
+                    let weak = weak_tex.clone();
+                    move |open, _, cx| {
+                        weak.update(cx, |this, cx| {
+                            this.texture_picker_open = *open;
+                            cx.notify();
+                        })
+                        .ok();
+                    }
+                })
+                .content(move |_, _, _cx| {
+                    let mut options = v_flex().gap_0p5().p_1().w_12();
+                    for (i, (label, texture, bg)) in [
+                        // 表面预设：底色 + 纹理成对出现，名字即效果。
+                        ("白板", None, None),
+                        ("水彩", Some(PaperTexture::Grain), Some(0xf7f2e8)),
+                        ("牛皮", Some(PaperTexture::Kraft), Some(0xc9a66b)),
+                        ("黑板", Some(PaperTexture::Chalkboard), Some(0x2a5240)),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let active = current_texture == texture;
+                        let weak_pick = weak_tex.clone();
+                        options = options.child(
+                            Button::new(("texture-opt", i))
+                                .ghost()
+                                .child(label)
+                                .selected(active)
+                                .aria_selected(active)
+                                .on_click(move |_, _, cx| {
+                                    weak_pick
+                                        .update(cx, |this, cx| {
+                                            this.texture_picker_open = false;
+                                            this.apply_surface(texture, bg, cx);
+                                        })
+                                        .ok();
+                                }),
+                        );
+                    }
+                    options
+                })
+        };
+        bar = bar.content(texture_picker);
+        bar = bar.child(bar_text_button("zoom-out", "−").on_click(move |_, _, cx| {
+            weak_out.update(cx, |this, cx| this.zoom_by(0.8, cx)).ok();
+        }));
+        bar = bar.child(
+            // Double-click the percentage to reset zoom to 100%, replacing the
+            // dedicated reset button (Excalidraw/Figma behavior). GPUI has no
+            // on_double_click helper, so the click handler counts the clicks.
+            Button::new("zoom-percent")
+                .compact()
+                .ghost()
+                .px_2()
+                .child(percent)
+                .tooltip("双击恢复 100%")
+                .on_click(move |event, _, cx| {
+                    if event.click_count() >= 2 {
+                        weak_reset.update(cx, |this, cx| this.zoom_reset(cx)).ok();
+                    }
+                }),
+        );
+        bar = bar.child(bar_text_button("zoom-in", "+").on_click(move |_, _, cx| {
+            weak_in.update(cx, |this, cx| this.zoom_by(1.25, cx)).ok();
+        }));
+        bar = bar.child(
+            bar_icon_button("zoom-fit", false, ic::zoom_fit(icon_color(false, cx)), cx)
+                .tooltip("适配内容")
+                .on_click(move |_, _, cx| {
+                    weak_fit
+                        .update(cx, |this, cx| {
+                            this.fit_content(cx);
+                            cx.notify();
+                        })
+                        .ok();
+                }),
+        );
+        bar = bar.child(
+            bar_icon_button(
+                "toggle-grid",
+                grid_on,
+                ic::grid(icon_color(grid_on, cx)),
+                cx,
+            )
+            .tooltip("网格")
+            .on_click(move |_, _, cx| {
+                weak_grid
+                    .update(cx, |this, cx| {
+                        this.show_grid = !this.show_grid;
+                        this.mark_dirty();
+                        cx.notify();
+                    })
+                    .ok();
+            }),
+        );
+        // Canvas surface swatches: white board / green chalkboard
+        // / black chalkboard. Same colors the AI's
+        // set_canvas_background presets use.
+        let mut swatches = div().flex().flex_row().gap_1().items_center();
+        for (i, (_name, color)) in [
+            ("白板", None),
+            ("墨绿黑板", Some(0x2A5240_u32)),
+            ("黑板黑", Some(0x1F1F1F_u32)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let weak_bg = weak.clone();
+            let active = self.canvas_background == color;
+            swatches = swatches.child(
+                div()
+                    .id(gpui::ElementId::named_usize("bg-swatch", i))
+                    .test_support()
+                    .w_4()
+                    .h_4()
+                    .rounded_full()
+                    .cursor_pointer()
+                    .border_1()
+                    .when(active, |d| d.border_2().border_color(theme.primary))
+                    .when(!active, |d| d.border_color(theme.border))
+                    .bg(match color {
+                        Some(c) => color_u32(c, 1.0),
+                        None => white(),
+                    })
+                    .on_click(move |_, _, cx| {
+                        weak_bg
+                            .update(cx, |this, cx| this.set_canvas_background(color, cx))
+                            .ok();
+                    }),
+            );
+        }
+        bar = bar.content(swatches);
+
         div()
             .absolute()
             .bottom_3()
             .when(panel_open, |d| d.right(px(panel_width + INSET)))
             .when(!panel_open, |d| d.right(px(INSET)))
-            .flex()
-            .child(
-                bar_container(cx)
-                    .child({
-                        // Texture picker: a popover like the AI bar's 低/中/高 —
-                        // the button toggles the panel, options pick directly;
-                        // no cycling through states.
-                        let mut tex_button = div().id("texture-picker").relative().child(
-                            // No active tint on the button itself — every
-                            // texture state reads the same (白板 included).
-                            bar_button(tex_label, false, cx).on_click(move |_, _, cx| {
-                                weak_tex
-                                    .update(cx, |this, cx| {
-                                        this.texture_picker_open = !this.texture_picker_open;
-                                        cx.notify();
-                                    })
-                                    .ok();
-                            }),
-                        );
-                        if self.texture_picker_open {
-                            let mut card = div()
-                                .absolute()
-                                .bottom_full()
-                                // Center the card over the button: the popup
-                                // is wider than the button, so shift left by
-                                // half the difference (both are fixed-width).
-                                .left(px(-6.0))
-                                .mb_1p5()
-                                .w_12()
-                                .bg(theme.popover)
-                                .border_1()
-                                .border_color(theme.border)
-                                .rounded_md()
-                                .shadow_lg()
-                                .p_1()
-                                .flex()
-                                .flex_col()
-                                .gap_0p5()
-                                // Clicks on the card's padding don't fall through.
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                // Any mouse-down outside the card closes it.
-                                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                                    this.texture_picker_open = false;
-                                    cx.notify();
-                                }));
-                            for (i, (label, texture, bg)) in [
-                                // 表面预设：底色 + 纹理成对出现，名字即效果。
-                                ("白板", None, None),
-                                ("水彩", Some(PaperTexture::Grain), Some(0xf7f2e8)),
-                                ("牛皮", Some(PaperTexture::Kraft), Some(0xc9a66b)),
-                                ("黑板", Some(PaperTexture::Chalkboard), Some(0x2a5240)),
-                            ]
-                            .into_iter()
-                            .enumerate()
-                            {
-                                let active = self.canvas_texture == texture;
-                                let weak_pick = weak.clone();
-                                let mut row = div()
-                                    .id(("texture-opt", i))
-                                    .px_1()
-                                    .py_1()
-                                    .rounded_sm()
-                                    .text_sm()
-                                    .text_center()
-                                    .cursor_pointer()
-                                    .child(label);
-                                if active {
-                                    row = row.bg(theme.accent).text_color(theme.primary);
-                                } else {
-                                    row = row
-                                        .hover(|s| s.bg(theme.muted))
-                                        .text_color(theme.foreground);
-                                }
-                                // Select on mouse-down (not click): the popup
-                                // unmounts on selection, swallowing the click's up.
-                                card = card.child(row.on_mouse_down(
-                                    MouseButton::Left,
-                                    move |_, _, cx| {
-                                        cx.stop_propagation();
-                                        weak_pick
-                                            .update(cx, |this, cx| {
-                                                this.texture_picker_open = false;
-                                                this.apply_surface(texture, bg, cx);
-                                            })
-                                            .ok();
-                                    },
-                                ));
-                            }
-                            tex_button = tex_button.child(card);
-                        }
-                        tex_button
-                    })
-                    .child(bar_button("−", false, cx).on_click(move |_, _, cx| {
-                        weak_out.update(cx, |this, cx| this.zoom_by(0.8, cx)).ok();
-                    }))
-                    .child(
-                        div()
-                            .id("zoom-percent")
-                            .test_support()
-                            .w_10()
-                            .text_center()
-                            .text_sm()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(theme.muted).rounded_md())
-                            // Double-click the percentage to reset zoom to 100%,
-                            // replacing the dedicated reset button (Excalidraw/
-                            // Figma behavior). GPUI has no on_double_click helper,
-                            // so detect it via MouseDownEvent::click_count == 2.
-                            .on_mouse_down(MouseButton::Left, move |event, _, cx| {
-                                if event.click_count >= 2 {
-                                    weak_reset.update(cx, |this, cx| this.zoom_reset(cx)).ok();
-                                }
-                            })
-                            .child(percent),
-                    )
-                    .child(bar_button("+", false, cx).on_click(move |_, _, cx| {
-                        weak_in.update(cx, |this, cx| this.zoom_by(1.25, cx)).ok();
-                    }))
-                    .child(
-                        bar_icon_button("zoom-fit", false, ic::zoom_fit(icon_color(false, cx)), cx)
-                            .on_click(move |_, _, cx| {
-                                weak_fit
-                                    .update(cx, |this, cx| {
-                                        this.fit_content(cx);
-                                        cx.notify();
-                                    })
-                                    .ok();
-                            }),
-                    )
-                    .child(
-                        bar_icon_button(
-                            "toggle-grid",
-                            grid_on,
-                            ic::grid(icon_color(grid_on, cx)),
-                            cx,
-                        )
-                        .on_click(move |_, _, cx| {
-                            weak_grid
-                                .update(cx, |this, cx| {
-                                    this.show_grid = !this.show_grid;
-                                    this.mark_dirty();
-                                    cx.notify();
-                                })
-                                .ok();
-                        }),
-                    )
-                    // Canvas surface swatches: white board / green chalkboard
-                    // / black chalkboard. Same colors the AI's
-                    // set_canvas_background presets use.
-                    .child({
-                        let mut swatches = div().flex().flex_row().gap_1().items_center();
-                        for (i, (_name, color)) in [
-                            ("白板", None),
-                            ("墨绿黑板", Some(0x2A5240_u32)),
-                            ("黑板黑", Some(0x1F1F1F_u32)),
-                        ]
-                        .into_iter()
-                        .enumerate()
-                        {
-                            let weak_bg = weak.clone();
-                            let active = self.canvas_background == color;
-                            swatches = swatches.child(
-                                div()
-                                    .id(gpui::ElementId::named_usize("bg-swatch", i))
-                                    .w_4()
-                                    .h_4()
-                                    .rounded_full()
-                                    .cursor_pointer()
-                                    .border_1()
-                                    .when(active, |d| d.border_2().border_color(theme.primary))
-                                    .when(!active, |d| d.border_color(theme.border))
-                                    .bg(match color {
-                                        Some(c) => color_u32(c, 1.0),
-                                        None => white(),
-                                    })
-                                    .on_click(move |_, _, cx| {
-                                        weak_bg
-                                            .update(cx, |this, cx| {
-                                                this.set_canvas_background(color, cx)
-                                            })
-                                            .ok();
-                                    }),
-                            );
-                        }
-                        swatches
-                    }),
-            )
+            .child(shielded(bar))
     }
 
     /// Bottom-left slide page bar: prev/next, page indicator, present, add.
@@ -9593,99 +9535,111 @@ impl BoardView {
             .unwrap_or(if total > 0 { 1 } else { 0 });
         let indicator = format!("{current}/{total}");
 
-        bar_container(cx)
+        let mut bar = floating_toolbar("page-bar", cx);
+        if total == 0 {
+            // No pages yet: the bar is just "add page" — flip controls and the
+            // page counter only make sense once pages exist.
+            bar = bar.child(
+                bar_icon_button(
+                    "page-add",
+                    false,
+                    Icon::new(IconName::Plus)
+                        .size(px(crate::icons::S))
+                        .text_color(icon_color(false, cx)),
+                    cx,
+                )
+                .tooltip("新建页面")
+                .on_click(move |_, _, cx| {
+                    weak_add_empty
+                        .update(cx, |this, cx| this.add_page_manual(cx))
+                        .ok();
+                }),
+            );
+        } else {
+            bar = bar.child(
+                bar_icon_button(
+                    "page-prev",
+                    false,
+                    Icon::new(IconName::ChevronLeft)
+                        .size(px(crate::icons::S))
+                        .text_color(icon_color(false, cx)),
+                    cx,
+                )
+                .tooltip("上一页")
+                .on_click(move |_, _, cx| {
+                    weak_prev
+                        .update(cx, |this, cx| this.goto_prev_page(cx))
+                        .ok();
+                }),
+            );
+            bar = bar.content(
+                div()
+                    .id("page-indicator")
+                    .test_support()
+                    .min_w_10()
+                    .text_center()
+                    .text_sm()
+                    .child(indicator),
+            );
+            bar = bar.child(
+                bar_icon_button(
+                    "page-next",
+                    false,
+                    Icon::new(IconName::ChevronRight)
+                        .size(px(crate::icons::S))
+                        .text_color(icon_color(false, cx)),
+                    cx,
+                )
+                .tooltip("下一页")
+                .on_click(move |_, _, cx| {
+                    weak_next
+                        .update(cx, |this, cx| this.goto_next_page(cx))
+                        .ok();
+                }),
+            );
+            bar = bar.child(
+                bar_text_button("present-start", "▶")
+                    .tooltip("演示")
+                    .on_click(move |_, window, cx| {
+                        weak_present
+                            .update(cx, |this, cx| this.start_presenting(window, cx))
+                            .ok();
+                    }),
+            );
+            bar = bar.child(
+                bar_icon_button(
+                    "page-add",
+                    false,
+                    Icon::new(IconName::Plus)
+                        .size(px(crate::icons::S))
+                        .text_color(icon_color(false, cx)),
+                    cx,
+                )
+                .tooltip("新建页面")
+                .on_click(move |_, _, cx| {
+                    weak_add
+                        .update(cx, |this, cx| this.add_page_manual(cx))
+                        .ok();
+                }),
+            );
+            bar = bar.child(
+                bar_icon_button("page-del", false, ic::trash(icon_color(false, cx)), cx)
+                    .tooltip("删除本页")
+                    .on_click(move |_, _, cx| {
+                        weak_del
+                            .update(cx, |this, cx| this.delete_current_page(cx))
+                            .ok();
+                    }),
+            );
+        }
+
+        div()
             .absolute()
             .bottom_3()
             .left_3()
             // Keep the page bar clear of the left explorer panel.
             .when(self.explorer_open, |d| d.left(px(Self::EXPLORER_W + 12.0)))
-            .when(total == 0, |d| {
-                // No pages yet: the bar is just "add page" — flip controls
-                // and the page counter only make sense once pages exist.
-                d.child(
-                    bar_icon_button(
-                        "page-add",
-                        false,
-                        Icon::new(IconName::Plus)
-                            .size(px(crate::icons::S))
-                            .text_color(icon_color(false, cx)),
-                        cx,
-                    )
-                    .on_click(move |_, _, cx| {
-                        weak_add_empty
-                            .update(cx, |this, cx| this.add_page_manual(cx))
-                            .ok();
-                    }),
-                )
-            })
-            .when(total > 0, |d| {
-                d.child(
-                    bar_icon_button(
-                        "page-prev",
-                        false,
-                        Icon::new(IconName::ChevronLeft)
-                            .size(px(crate::icons::S))
-                            .text_color(icon_color(false, cx)),
-                        cx,
-                    )
-                    .on_click(move |_, _, cx| {
-                        weak_prev
-                            .update(cx, |this, cx| this.goto_prev_page(cx))
-                            .ok();
-                    }),
-                )
-                .child(
-                    div()
-                        .id("page-indicator")
-                        .min_w_10()
-                        .text_center()
-                        .text_sm()
-                        .child(indicator),
-                )
-                .child(
-                    bar_icon_button(
-                        "page-next",
-                        false,
-                        Icon::new(IconName::ChevronRight)
-                            .size(px(crate::icons::S))
-                            .text_color(icon_color(false, cx)),
-                        cx,
-                    )
-                    .on_click(move |_, _, cx| {
-                        weak_next
-                            .update(cx, |this, cx| this.goto_next_page(cx))
-                            .ok();
-                    }),
-                )
-                .child(bar_button("▶", false, cx).on_click(move |_, window, cx| {
-                    weak_present
-                        .update(cx, |this, cx| this.start_presenting(window, cx))
-                        .ok();
-                }))
-                .child(
-                    bar_icon_button(
-                        "page-add",
-                        false,
-                        Icon::new(IconName::Plus)
-                            .size(px(crate::icons::S))
-                            .text_color(icon_color(false, cx)),
-                        cx,
-                    )
-                    .on_click(move |_, _, cx| {
-                        weak_add
-                            .update(cx, |this, cx| this.add_page_manual(cx))
-                            .ok();
-                    }),
-                )
-                .child(
-                    bar_icon_button("page-del", false, ic::trash(icon_color(false, cx)), cx)
-                        .on_click(move |_, _, cx| {
-                            weak_del
-                                .update(cx, |this, cx| this.delete_current_page(cx))
-                                .ok();
-                        }),
-                )
-            })
+            .child(shielded(bar))
     }
 
     /// Full-screen presentation overlay: floating page controls in the same
@@ -9706,70 +9660,66 @@ impl BoardView {
             .flex()
             .justify_center()
             .when(self.present_chrome_visible, |d| {
-                d.child(
-                    bar_container(cx)
-                        .gap_1p5()
-                        .child(
-                            bar_icon_button(
-                                "present-prev",
-                                false,
-                                Icon::new(IconName::ChevronLeft)
-                                    .size(ic_s)
-                                    .text_color(icon_color(false, cx)),
-                                cx,
-                            )
-                            .on_click(move |_, _, cx| {
-                                weak_prev
-                                    .update(cx, |this, cx| this.goto_prev_page(cx))
-                                    .ok();
-                            }),
+                let bar = floating_toolbar("present-bar", cx)
+                    .gap_1p5()
+                    .child(
+                        bar_icon_button(
+                            "present-prev",
+                            false,
+                            Icon::new(IconName::ChevronLeft)
+                                .size(ic_s)
+                                .text_color(icon_color(false, cx)),
+                            cx,
                         )
-                        .child(
-                            div()
-                                .min_w_12()
-                                .text_center()
-                                .text_sm()
-                                .child(format!("{current}/{total}")),
+                        .tooltip("上一页")
+                        .on_click(move |_, _, cx| {
+                            weak_prev
+                                .update(cx, |this, cx| this.goto_prev_page(cx))
+                                .ok();
+                        }),
+                    )
+                    .content(
+                        div()
+                            .min_w_12()
+                            .text_center()
+                            .text_sm()
+                            .child(format!("{current}/{total}")),
+                    )
+                    .child(
+                        bar_icon_button(
+                            "present-next",
+                            false,
+                            Icon::new(IconName::ChevronRight)
+                                .size(ic_s)
+                                .text_color(icon_color(false, cx)),
+                            cx,
                         )
-                        .child(
-                            bar_icon_button(
-                                "present-next",
-                                false,
-                                Icon::new(IconName::ChevronRight)
-                                    .size(ic_s)
-                                    .text_color(icon_color(false, cx)),
-                                cx,
-                            )
-                            .on_click(move |_, _, cx| {
-                                weak_next
-                                    .update(cx, |this, cx| this.goto_next_page(cx))
-                                    .ok();
-                            }),
+                        .tooltip("下一页")
+                        .on_click(move |_, _, cx| {
+                            weak_next
+                                .update(cx, |this, cx| this.goto_next_page(cx))
+                                .ok();
+                        }),
+                    )
+                    // A slim divider, then exit.
+                    .content(bar_divider())
+                    .child(
+                        bar_icon_button(
+                            "present-exit",
+                            false,
+                            Icon::new(IconName::Close)
+                                .size(ic_s)
+                                .text_color(icon_color(false, cx)),
+                            cx,
                         )
-                        // A slim divider, then exit — the keyboard hint the
-                        // old text bar carried, as a button.
-                        .child(
-                            div()
-                                .w(px(1.0))
-                                .h_5()
-                                .bg(crate::theme::chrome(cx).border.opacity(0.6)),
-                        )
-                        .child(
-                            bar_icon_button(
-                                "present-exit",
-                                false,
-                                Icon::new(IconName::Close)
-                                    .size(ic_s)
-                                    .text_color(icon_color(false, cx)),
-                                cx,
-                            )
-                            .on_click(move |_, window, cx| {
-                                weak_exit
-                                    .update(cx, |this, cx| this.exit_presenting(window, cx))
-                                    .ok();
-                            }),
-                        ),
-                )
+                        .tooltip("退出演示")
+                        .on_click(move |_, window, cx| {
+                            weak_exit
+                                .update(cx, |this, cx| this.exit_presenting(window, cx))
+                                .ok();
+                        }),
+                    );
+                d.child(shielded(bar))
             })
     }
 

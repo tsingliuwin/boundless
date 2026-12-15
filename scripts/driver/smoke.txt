@@ -24,12 +24,13 @@ wait 300
 find id:"zoom-percent"
 
 # Shrink the window: with the explorer open there is no longer room for the
-# whole toolbar, which keeps what fits and hands the rest to 「更多」.
+# whole toolbar, which keeps what fits and hands the rest to 「更多」. The menu
+# that opens is one of the kit's popovers; its rows are what the driver finds.
 resize 800 700
 wait 300
 click id:"更多"
 wait 300
-find id:"toolbar-more"
+find id:"toolbar-more::保存"
 
 # Put things back and leave.
 resize 1440 900
