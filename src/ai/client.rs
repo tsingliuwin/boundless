@@ -15,6 +15,8 @@ use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
+use super::canvas_ops::TextEdit;
+
 /// One ordered step in an assistant turn: a chunk of reasoning/thinking, or a
 /// tool call with its arguments. Steps are kept in execution order so the UI can
 /// render the "think → tool → think → tool → answer" loop the way a person would
@@ -51,6 +53,11 @@ pub enum AssistantStep {
         /// pending tools and legacy steps.
         #[serde(skip)]
         result: String,
+        /// What the op wrote to text on the board — the step's before/after
+        /// view. Only text edits carry it. Kept with the conversation, so one
+        /// that is opened again still shows what a text edit changed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text_edit: Option<TextEdit>,
     },
     /// A chunk of the model's visible text output (the actual reply, as
     /// opposed to reasoning). Kept as a step so it lands in the right
@@ -145,6 +152,7 @@ impl ChatMessage {
                 error: false,
                 id: String::new(),
                 result: String::new(),
+                text_edit: None,
             });
         }
         out
@@ -209,6 +217,10 @@ mod tests {
                 error: false,
                 id: String::new(),
                 result: String::new(),
+                text_edit: Some(TextEdit {
+                    old: Some("标题".into()),
+                    new: "新标题".into(),
+                }),
             },
             AssistantStep::Reasoning {
                 text: "再连线".into(),
@@ -220,6 +232,7 @@ mod tests {
                 error: false,
                 id: String::new(),
                 result: String::new(),
+                text_edit: None,
             },
         ];
         let json = serde_json::to_string(&m).unwrap();

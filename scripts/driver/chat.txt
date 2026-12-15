@@ -1,0 +1,57 @@
+# The chat panel's controls (the kit's buttons, toggle group, popover and
+# error alert) through the UI driver.
+#
+#   cargo run --features driver < scripts/driver/chat.txt
+#
+# Same setup as smoke.txt (GPUI_KIT_DRIVER=stdin; BOUNDLESS_DRIVER_HIDDEN=1
+# keeps the window off the desktop), and BOUNDLESS_HOME pointing at a scratch
+# folder that holds this config.json before the app starts:
+#
+#   {"base_url": "http://127.0.0.1:9/v1", "api_key": "", "model": "probe", "reasoning_effort": "medium"}
+#
+# The script ends by sending a message. An empty home would not stay empty:
+# on its first run the app copies its provider settings over from the legacy
+# config directory, key included, and the message would go out to the real
+# model. With a base URL that refuses connections it fails at once instead,
+# and the panel shows the error the script looks for.
+# Lines starting with # are ignored.
+#
+# The input is the kit's text area, which does not register with the driver
+# (only the group around an input does), so the script clicks it where the
+# docked panel has it at 1440×900.
+
+windows
+resize 1440 900
+wait 800
+
+# A fresh home opens on the floating bar at the bottom, where the reasoning
+# level is a popover. Its trigger shows the level in use, 中; the popover's
+# own rows are 低, 中 and 高, the middle one checked.
+find id:"reasoning-picker"
+click id:"reasoning-picker"
+wait 400
+find label:"低"
+click label:"高"
+wait 400
+# The trigger now reads 高, and the popover is gone.
+find label:"高"
+
+# The docked panel shows the levels as a segmented group, on the level the
+# popover left: the reply to this find has 高 checked.
+click id:"chat-mode-expand"
+wait 600
+find label:"高"
+find id:"chat-collapse"
+find id:"chat-new"
+find id:"model-label"
+
+# The message fails at once. The error is a banner over the input, which the
+# driver knows by its close button; closing it clears the error.
+click 1250 820
+type 你好
+key enter
+wait 1500
+find label:"Close"
+click label:"Close"
+wait 400
+quit

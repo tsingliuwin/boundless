@@ -25,7 +25,7 @@ use rig_core::message::Message as RigMessage;
 use rig_core::providers::openai::{self, Client as OpenAIClient};
 use rig_core::streaming::{StreamedAssistantContent, StreamingChat};
 
-use super::canvas_ops::{CanvasOp, CanvasOpError, CanvasOpOutcome};
+use super::canvas_ops::{CanvasOp, CanvasOpError, CanvasOpOutcome, CanvasOpReply, TextEdit};
 use super::client::ChatMessage;
 use super::settings::AiSettings;
 use super::tools::all_tools;
@@ -159,7 +159,9 @@ pub enum AgentEvent {
     CanvasOp {
         op: CanvasOp,
         pre_assigned_id: Option<uuid::Uuid>,
-        reply: futures::channel::oneshot::Sender<CanvasOpOutcome>,
+        /// 主线程的回执：操作的权威结果，外加它对画布文字的改动（只有
+        /// 改文字的操作带，其余为 None）。
+        reply: futures::channel::oneshot::Sender<CanvasOpReply>,
     },
     /// 模板工具：按 id 前缀从画布提取元素（含容器绑定标签的克隆），主线程
     /// 返回元素本体供工具持久化；`delete_source` 为 true 时主线程在克隆后
@@ -187,11 +189,14 @@ pub enum AgentEvent {
     /// A tool call finished executing. `id` matches the `ToolCall` event's `id`
     /// so the UI can mark the corresponding step done; `result` is the tool's
     /// return text (e.g. "已添加到画布"), and `is_error` marks a failure (e.g.
-    /// a validation rejection or a missing element id).
+    /// a validation rejection or a missing element id). `text_edit` is what
+    /// the op wrote to text on the board, for the step's before/after view;
+    /// `None` for every other tool and for a failed call.
     ToolResult {
         id: String,
         result: String,
         is_error: bool,
+        text_edit: Option<TextEdit>,
     },
     /// Stream completed; `text` is the full final assistant message.
     /// `drew_anything` is true if at least one tool call was made this turn —

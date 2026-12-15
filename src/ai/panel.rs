@@ -4,27 +4,39 @@
 //! Input fields use gpui-component's `InputState`/`Input` (multi-line with
 //! auto-grow, IME, selection, clipboard) instead of a hand-rolled TextField.
 
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use futures::StreamExt;
 use gpui::prelude::*;
 use gpui::*;
-use gpui_component::button::{Button, ButtonVariants};
+use gpui_base::TestSupportExt;
+use gpui_component::alert::Alert;
+use gpui_component::bubble::{Bubble, BubbleVariant};
+use gpui_component::button::{Button, ButtonVariants, Toggle, ToggleGroup, ToggleVariants};
+use gpui_component::collapsible::Collapsible;
+use gpui_component::diff::{Diff, DiffFile, DiffHunkSeparator, DiffInlineUnit, DiffState};
 use gpui_component::empty::{
     Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle,
 };
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
+use gpui_component::message::{Message, MessageAlignment, MessageContent};
 use gpui_component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_component::notification::Notification;
+use gpui_component::popover::Popover;
 use gpui_component::shimmer::ShimmerText;
-use gpui_component::text::TextView;
-use gpui_component::{Icon, IconName, Sizable, WindowExt};
+use gpui_component::skeleton::Skeleton;
+use gpui_component::text::{TextView, TextViewState};
+use gpui_component::{h_flex, v_flex, ActiveTheme as _, Icon, IconName, Sizable, WindowExt};
 
 use crate::board::BoardView;
 
 use super::agent::{AgentEvent, AgentRequest, BoundlessAgent};
+use super::canvas_ops::{
+    text_edit_hunks, text_edit_of, text_edit_patch, text_insert_patch, CanvasOpReply, TextEdit,
+};
 use super::client::ChatMessage;
 use super::settings::{AiSettings, ReasoningLevel};
 use super::store::{self, create_session, list_sessions, load_messages};
@@ -100,6 +112,17 @@ pub struct AiPanel {
     /// Keys of (message index, step index) the user has toggled open in a
     /// completed message. All steps default to collapsed once streaming ends.
     open_done_steps: std::collections::HashSet<(usize, usize)>,
+    /// Parsed reply text, owned by the panel rather than by the text view:
+    /// it can then tell when a long reply is still being parsed in the
+    /// background (a skeleton stands in until it lands), and hear where the
+    /// reader's selection settles. Keyed by the id of the text block.
+    reply_states: RefCell<HashMap<ElementId, Entity<TextViewState>>>,
+    /// The before/after view of each text-editing tool step, built the first
+    /// time the step is shown expanded and kept. Keyed like `open_done_steps`.
+    diff_states: RefCell<HashMap<(usize, usize), Entity<DiffState>>>,
+    /// The reply text the reader selected and the message it is in. That
+    /// message offers 「引用追问」 until the selection clears or is used.
+    quote: Option<(usize, String)>,
     /// Scrolling state of the messages area, gpui-component's transcript list.
     /// It owns only the list's bookkeeping — which rows exist and how tall each
     /// was last measured — and follows the tail for as long as the reader
@@ -119,6 +142,13 @@ pub struct AiPanel {
     active_skill: super::skills::ActiveSkill,
     _subscriptions: Vec<Subscription>,
 }
+
+/// The reasoning-effort levels, lowest first.
+const REASONING_LEVELS: [ReasoningLevel; 3] = [
+    ReasoningLevel::Low,
+    ReasoningLevel::Medium,
+    ReasoningLevel::High,
+];
 
 /// Default / min / max panel width in px.
 pub const DEFAULT_WIDTH: f32 = 360.0;
@@ -250,6 +280,9 @@ impl AiPanel {
             narration_retried: false,
             open_stream_steps: HashSet::new(),
             open_done_steps: HashSet::new(),
+            reply_states: RefCell::new(HashMap::new()),
+            diff_states: RefCell::new(HashMap::new()),
+            quote: None,
             scroller,
             live_reasoning_scroll: ScrollHandle::new(),
             width: DEFAULT_WIDTH,
@@ -416,10 +449,20 @@ impl AiPanel {
         self.streaming = None;
         self.error = None;
         self.open_stream_steps.clear();
-        self.open_done_steps.clear();
+        self.forget_messages();
         self.active_skill.clear();
         self.rows_replaced(cx);
         cx.notify();
+    }
+
+    /// Forget everything keyed by a message's position in the transcript:
+    /// it was swapped for another conversation's, and the same positions now
+    /// name other messages.
+    fn forget_messages(&mut self) {
+        self.open_done_steps.clear();
+        self.quote = None;
+        self.reply_states.borrow_mut().clear();
+        self.diff_states.borrow_mut().clear();
     }
 
     /// Start a brand-new, empty session and switch to it.
@@ -429,6 +472,7 @@ impl AiPanel {
         self.error = None;
         self.session_id = create_session();
         self.messages.clear();
+        self.forget_messages();
         self.rows_replaced(cx);
         self.active_skill.clear();
         cx.notify();
@@ -513,6 +557,7 @@ impl AiPanel {
             Ok(msgs) => {
                 self.session_id = id;
                 self.messages = msgs;
+                self.forget_messages();
                 self.rows_replaced(cx);
             }
             Err(e) => {
@@ -788,21 +833,24 @@ impl AiPanel {
                 reply,
             } => {
                 // Apply on the main thread, refresh the shared snapshot, and
-                // relay the authoritative outcome back to the waiting tool.
-                let outcome = board
+                // relay the authoritative outcome back to the waiting tool —
+                // with the before/after of any text the op wrote, read off
+                // the board before the op touches it.
+                let reply_value = board
                     .update(cx, |board, cx| {
+                        let text_edit = text_edit_of(&op, |id| text_on_board(board, id));
                         let outcome = board.apply_canvas_op(op, pre_assigned_id, cx);
                         let fresh = board.element_snapshot();
                         let mut snap = snapshot.lock().unwrap_or_else(|e| e.into_inner());
                         *snap = fresh;
-                        outcome
+                        CanvasOpReply { outcome, text_edit }
                     })
                     .unwrap_or_else(|_| {
-                        Err(crate::ai::canvas_ops::CanvasOpError::internal(
+                        CanvasOpReply::new(Err(crate::ai::canvas_ops::CanvasOpError::internal(
                             "画布操作失败：视图已销毁",
-                        ))
+                        )))
                     });
-                let _ = reply.send(outcome);
+                let _ = reply.send(reply_value);
                 cx.notify();
                 true
             }
@@ -864,6 +912,7 @@ impl AiPanel {
                         error: false,
                         id,
                         result: String::new(),
+                        text_edit: None,
                     });
                 }
                 cx.notify();
@@ -873,6 +922,7 @@ impl AiPanel {
                 id,
                 result,
                 is_error,
+                text_edit,
             } => {
                 super::log::log_tool_result(is_error, &result);
                 if let Some(s) = panel.streaming.as_mut() {
@@ -882,6 +932,7 @@ impl AiPanel {
                             done,
                             error,
                             result: step_result,
+                            text_edit: step_edit,
                             ..
                         } = step
                         {
@@ -889,6 +940,7 @@ impl AiPanel {
                                 *done = true;
                                 *error = is_error;
                                 *step_result = result.clone();
+                                *step_edit = text_edit;
                                 break;
                             }
                         }
@@ -982,6 +1034,16 @@ impl AiPanel {
     }
 }
 
+/// The text of the element a tool's `id` names (an 8-char prefix or a full
+/// UUID), read off the board.
+fn text_on_board(board: &BoardView, id: &str) -> Option<String> {
+    board
+        .element_snapshot()
+        .into_iter()
+        .find(|e| e.id.starts_with(id) || id.starts_with(&e.id))
+        .and_then(|e| e.text)
+}
+
 impl Render for AiPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = crate::theme::chrome(cx);
@@ -1025,18 +1087,23 @@ impl Render for AiPanel {
                     .child("AI无界"),
             )
             .child(
-                div()
-                    .flex()
-                    .flex_row()
+                h_flex()
                     .gap_1()
                     .child(
                         // Collapse back to the compact bottom bar.
-                        header_action("收起", cx).on_click(
-                            cx.listener(|this, _, window, cx| this.set_compact(true, window, cx)),
-                        ),
+                        Button::new("chat-collapse")
+                            .small()
+                            .ghost()
+                            .label("收起")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.set_compact(true, window, cx)
+                            })),
                     )
                     .child(
-                        header_action("新建", cx)
+                        Button::new("chat-new")
+                            .small()
+                            .ghost()
+                            .label("新建")
                             .on_click(cx.listener(|this, _, _, cx| this.clear_chat(cx))),
                     ),
             );
@@ -1096,16 +1163,20 @@ impl Render for AiPanel {
         };
 
         // ---- error bar ----
-        let error_bar = if let Some(err) = &self.error {
-            div()
-                .px_3()
-                .py_2()
-                .bg(theme.danger.opacity(0.08))
+        // The kit's error alert as a full-width banner above the input. The
+        // reader can dismiss it; the next message clears it anyway.
+        let error_bar: AnyElement = match &self.error {
+            Some(err) => Alert::error("chat-error", err.clone())
+                .small()
+                .banner()
+                .border_0()
                 .text_xs()
-                .text_color(theme.danger)
-                .child(err.clone())
-        } else {
-            div().hidden()
+                .on_close(cx.listener(|this, _, _, cx| {
+                    this.error = None;
+                    cx.notify();
+                }))
+                .into_any_element(),
+            None => div().into_any_element(),
         };
 
         // ---- input area ----
@@ -1145,13 +1216,15 @@ impl Render for AiPanel {
             .px(px(6.0))
             .py(px(4.0))
             .child(
-                div()
-                    .id("model-label")
-                    .text_xs()
+                // A quiet kit button: the model's name, opening the settings
+                // page where the model is chosen. The name is its label, so
+                // that is what it is announced as — not its tooltip.
+                Button::new("model-label")
+                    .xsmall()
+                    .ghost()
                     .text_color(theme.muted_foreground)
-                    .child(format!("模型: {model_name}"))
-                    .cursor_pointer()
-                    .hover(|s| s.text_color(theme.foreground))
+                    .label(format!("模型: {model_name}"))
+                    .tooltip("在设置里更换模型")
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.board
                             .update(cx, |board, cx| board.open_settings(window, cx))
@@ -1288,136 +1361,84 @@ impl Render for AiPanel {
 }
 
 impl AiPanel {
-    /// Reasoning-effort segmented control (低/中/高) for the docked panel's
-    /// toolbar. The compact bar uses the popup picker instead
-    /// ([`Self::render_reasoning_picker`]).
-    fn reasoning_control(&self, cx: &mut Context<Self>) -> Div {
-        let theme = crate::theme::chrome(cx);
-        let current_reasoning = self.reasoning;
-        let mut control = div()
-            .flex()
-            .flex_row()
-            .rounded_md()
-            .overflow_hidden()
-            .border_1()
-            .border_color(theme.border);
-        for (i, level) in [
-            ReasoningLevel::Low,
-            ReasoningLevel::Medium,
-            ReasoningLevel::High,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let active = level == current_reasoning;
-            let mut seg = div()
-                .id(("reasoning", i))
-                .px_2()
-                .py_1()
-                .text_xs()
-                .cursor_pointer()
-                .child(level.label());
-            if active {
-                seg = seg.bg(theme.primary).text_color(theme.popover);
-            } else {
-                seg = seg
-                    .hover(|s| s.bg(theme.muted))
-                    .text_color(theme.foreground);
-            }
-            control = control.child(seg.on_click(cx.listener(move |this, _, _, cx| {
-                this.set_reasoning(level, cx);
-            })));
+    /// Reasoning-effort control (低/中/高) for the docked panel's toolbar:
+    /// the kit's segmented toggle group. The compact bar uses a popover
+    /// instead ([`Self::render_reasoning_picker`]).
+    fn reasoning_control(&self, cx: &mut Context<Self>) -> ToggleGroup {
+        let mut group = ToggleGroup::new("reasoning-group")
+            .single()
+            .segmented()
+            .outline()
+            // As tall as the send button beside it, so neither dwarfs the
+            // other.
+            .small()
+            .accessibility_label("推理强度");
+        for (ix, level) in REASONING_LEVELS.into_iter().enumerate() {
+            group = group.child(
+                Toggle::new(ElementId::named_usize("reasoning", ix))
+                    .label(level.label())
+                    .tooltip(format!("推理强度：{}", level.label()))
+                    .checked(self.reasoning == level),
+            );
         }
-        control
+        group.on_click(cx.listener(|this, next: &Vec<bool>, _, cx| {
+            // Clicking the level already in use clears the group's selection;
+            // the level itself does not change.
+            if let Some(ix) = only_checked(next) {
+                this.set_reasoning(REASONING_LEVELS[ix], cx);
+            }
+        }))
     }
 
-    /// The compact bar's reasoning control: one button showing only the
-    /// current level; clicking opens a small picker above it. The picker is
-    /// a child of the button so `on_mouse_down_out` can close it on any
-    /// outside click, while clicks on the button itself just toggle.
-    fn render_reasoning_picker(&mut self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let theme = crate::theme::chrome(cx);
-        let current_reasoning = self.reasoning;
-        let mut button = div()
-            .id("reasoning-picker")
-            .relative()
+    /// The compact bar's reasoning control: the kit `Popover` hanging from a
+    /// button that shows the current level. The options pick directly — no
+    /// cycling through levels.
+    fn render_reasoning_picker(&mut self, cx: &mut Context<Self>) -> Popover {
+        let current = self.reasoning;
+        let trigger = Button::new("reasoning-picker")
+            .small()
+            .ghost()
             .h_7()
-            .px_2()
-            .rounded_md()
-            .flex()
-            .items_center()
-            .text_xs()
-            .text_color(theme.foreground)
-            .cursor_pointer()
-            .hover(|s| s.bg(theme.muted))
-            .child(self.reasoning.label())
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.reasoning_popup_open = !this.reasoning_popup_open;
+            .label(current.label())
+            .tooltip("推理强度")
+            .aria_expanded(self.reasoning_popup_open);
+        let weak = cx.weak_entity();
+        Popover::new("reasoning-popover")
+            .trigger(trigger)
+            .anchor(Anchor::TopRight)
+            .offset(px(6.0))
+            .open(self.reasoning_popup_open)
+            .on_open_change(cx.listener(|this, open: &bool, _, cx| {
+                this.reasoning_popup_open = *open;
                 cx.notify();
-            }));
-
-        if self.reasoning_popup_open {
-            let mut rows = div()
-                .absolute()
-                .bottom_full()
-                .right_0()
-                .mb_1p5()
-                .w_12()
-                .bg(theme.popover)
-                .border_1()
-                .border_color(theme.border)
-                .rounded_md()
-                .shadow_lg()
-                .p_1()
-                .flex()
-                .flex_col()
-                .gap_0p5()
-                // Clicks on the card itself (padding) don't fall through.
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                // Any mouse-down outside the card closes the picker.
-                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                    this.reasoning_popup_open = false;
-                    cx.notify();
-                }));
-            for (i, level) in [
-                ReasoningLevel::Low,
-                ReasoningLevel::Medium,
-                ReasoningLevel::High,
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let active = level == current_reasoning;
-                let mut row = div()
-                    .id(("reasoning-opt", i))
-                    .px_1()
-                    .py_1()
-                    .text_center()
-                    .rounded_sm()
-                    .text_xs()
-                    .cursor_pointer()
-                    .child(level.label());
-                if active {
-                    row = row.bg(theme.accent).text_color(theme.primary);
-                } else {
-                    row = row
-                        .hover(|s| s.bg(theme.muted))
-                        .text_color(theme.foreground);
+            }))
+            .content(move |_, _, _| {
+                let mut options = v_flex().gap_0p5().p_1().w_12();
+                for (ix, level) in REASONING_LEVELS.into_iter().enumerate() {
+                    let weak_pick = weak.clone();
+                    options = options.child(
+                        Toggle::new(ElementId::named_usize("reasoning-opt", ix))
+                            .small()
+                            .w_full()
+                            .label(level.label())
+                            .checked(current == level)
+                            .on_click(move |on, _, cx| {
+                                weak_pick
+                                    .update(cx, |this, cx| {
+                                        this.reasoning_popup_open = false;
+                                        // Picking the level already in use
+                                        // only closes the popover.
+                                        if *on {
+                                            this.set_reasoning(level, cx);
+                                        }
+                                        cx.notify();
+                                    })
+                                    .ok();
+                            }),
+                    );
                 }
-                // Select on mouse-down (not click): the popup unmounts on
-                // selection, which would swallow the click's up event.
-                rows = rows.child(row.on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.reasoning_popup_open = false;
-                        this.set_reasoning(level, cx);
-                    }),
-                ));
-            }
-            button = button.child(rows);
-        }
-        button
+                options
+            })
     }
 
     /// The compact conversation form: a floating bottom-center input bar with
@@ -1459,19 +1480,14 @@ impl AiPanel {
 
         // Expand back to the docked chat panel (the mic-icon slot in the
         // reference layout).
-        let expand_btn = div()
-            .id("chat-mode-expand")
-            .w_7()
+        let expand_btn = Button::new("chat-mode-expand")
+            .small()
+            .ghost()
             .h_7()
-            .rounded_md()
-            .flex()
-            .items_center()
-            .justify_center()
+            .icon(Icon::new(IconName::PanelRightOpen))
             .text_color(theme.muted_foreground)
-            .cursor_pointer()
-            .hover(|s| s.bg(theme.muted).text_color(theme.foreground))
-            .on_click(cx.listener(|this, _, window, cx| this.set_compact(false, window, cx)))
-            .child(Icon::new(IconName::PanelRightOpen));
+            .tooltip("展开对话面板")
+            .on_click(cx.listener(|this, _, window, cx| this.set_compact(false, window, cx)));
 
         let bar = div()
             .w(px(compact_bar_width(span)))
@@ -1701,6 +1717,7 @@ impl AiPanel {
                 done,
                 error,
                 result,
+                text_edit,
                 ..
             } => {
                 // Each tool call is its own full-width expandable step - like a
@@ -1737,14 +1754,22 @@ impl AiPanel {
                         cx.notify();
                     }),
                     open.then(|| {
-                        styled_body(
-                            "tool-body",
-                            idx,
-                            StyledBodyKind::Tool,
-                            body_text,
-                            cx.entity_id(),
-                            window,
-                            cx,
+                        tool_body(
+                            styled_body(
+                                "tool-body",
+                                idx,
+                                StyledBodyKind::Tool,
+                                body_text,
+                                cx.entity_id(),
+                                window,
+                                cx,
+                            ),
+                            // The streaming row is about to be the next stored
+                            // message; key the view by that position, so it is
+                            // the same view before and after the move.
+                            text_edit.as_ref().filter(|_| !*error).map(|edit| {
+                                self.text_edit_diff((self.messages.len(), idx), edit, window, cx)
+                            }),
                         )
                     }),
                     cx,
@@ -1829,6 +1854,7 @@ impl AiPanel {
                 done,
                 error,
                 result,
+                text_edit,
                 ..
             } => {
                 let open = self.open_done_steps.contains(&key);
@@ -1861,14 +1887,20 @@ impl AiPanel {
                         cx.notify();
                     }),
                     open.then(|| {
-                        styled_body(
-                            "tool-body-done",
-                            msg_idx * 100000 + step_idx,
-                            StyledBodyKind::Tool,
-                            body_text,
-                            cx.entity_id(),
-                            window,
-                            cx,
+                        tool_body(
+                            styled_body(
+                                "tool-body-done",
+                                msg_idx * 100000 + step_idx,
+                                StyledBodyKind::Tool,
+                                body_text,
+                                cx.entity_id(),
+                                window,
+                                cx,
+                            ),
+                            // A failed call changed nothing on the board.
+                            text_edit.as_ref().filter(|_| !*error).map(|edit| {
+                                self.text_edit_diff((msg_idx, step_idx), edit, window, cx)
+                            }),
                         )
                     }),
                     cx,
@@ -1878,13 +1910,12 @@ impl AiPanel {
             // Text steps: inline rendered, selectable, not collapsible.
             super::client::AssistantStep::Text { text } => div()
                 .text_sm()
-                .child(
-                    TextView::markdown(
-                        ElementId::named_usize("ai-msg-text", msg_idx * 100000 + step_idx),
-                        text.clone(),
-                    )
-                    .selectable(true),
-                )
+                .child(self.reply_text(
+                    ElementId::named_usize("ai-msg-text", msg_idx * 100000 + step_idx),
+                    msg_idx,
+                    text,
+                    cx,
+                ))
                 .into_any_element(),
         }
     }
@@ -2018,16 +2049,24 @@ impl AiPanel {
                 // Text steps above — TextView keys its parsed-content state by
                 // ElementId, and msg_idx*100000+step_idx can numerically
                 // collide with a plain message index.
-                step =
-                    step.child(div().text_sm().child(
-                        TextView::markdown(("ai-msg-content", idx), content).selectable(true),
-                    ));
+                step = step.child(div().text_sm().child(self.reply_text(
+                    ElementId::named_usize("ai-msg-content", idx),
+                    idx,
+                    &content,
+                    cx,
+                )));
+            }
+            if self.quote.as_ref().is_some_and(|(at, _)| *at == idx) {
+                // In a row, the offer keeps the width of its label; alone in
+                // the step column it would stretch across it.
+                step = step.child(h_flex().child(quote_button(idx, cx)));
             }
 
             return step.into_any_element();
         }
 
-        message_bubble(idx, &msg.role, content, cx).into_any_element()
+        self.message_bubble(idx, &msg.role, &content, cx)
+            .into_any_element()
     }
 
     /// Collapsed summary of a run of consecutive tool calls: one quiet row
@@ -2082,62 +2121,226 @@ impl AiPanel {
     }
 }
 
-fn message_bubble(idx: usize, role: &str, content: String, cx: &App) -> Div {
-    let theme = crate::theme::chrome(cx);
-    let is_user = role == "user";
-    let id = if is_user {
-        ElementId::named_usize("ai-msg-user", idx)
-    } else {
-        ElementId::named_usize("ai-msg-plain", idx)
-    };
-    // User bubbles size to their text width (max ~85% of panel) and align right;
-    // AI bubbles take full width so wrapped text aligns left cleanly.
-    let bubble = if is_user {
-        div()
-            .px_3()
-            .py_2()
-            .rounded_lg()
-            .text_sm()
-            .max_w(px(360.0))
-            .min_w_0()
-            .child(TextView::markdown(id, content).selectable(true))
-            .bg(theme.muted)
-    } else {
-        // AI messages: plain text, no card background/border — content flows
-        // naturally (reasoning → tools → text) without a visual container.
-        div()
-            .px_1()
-            .py_1()
-            .text_sm()
-            .w_full()
-            .min_w_0()
-            .child(TextView::markdown(id, content).selectable(true))
-    };
-    let mut col = div().flex().flex_col().gap_1();
-    // User messages: bubble aligns right (items_end prevents the default
-    // stretch that would force the bubble to full width). AI messages: bubble
-    // takes full width (items_start + w_full on the bubble).
-    if is_user {
-        col = col.items_end();
-    } else {
-        col = col.items_start();
+impl AiPanel {
+    /// One message without steps — a user's message, or a reply that is plain
+    /// text — as the kit's `Message` row. A user's text sits in a bubble at
+    /// the trailing edge; a reply's runs the full width with no card behind
+    /// it, and offers 「引用追问」 while the reader has a selection in it.
+    fn message_bubble(
+        &self,
+        idx: usize,
+        role: &str,
+        content: &str,
+        cx: &mut Context<Self>,
+    ) -> Message {
+        let is_user = role == "user";
+        let id = if is_user {
+            ElementId::named_usize("ai-msg-user", idx)
+        } else {
+            ElementId::named_usize("ai-msg-plain", idx)
+        };
+        let mut message = Message::new()
+            .id(id.clone())
+            .role(Role::ListItem)
+            .alignment(if is_user {
+                MessageAlignment::End
+            } else {
+                MessageAlignment::Start
+            });
+        if is_user {
+            message = message.content(
+                MessageContent::new().bubble(
+                    Bubble::new()
+                        .with_variant(BubbleVariant::Secondary)
+                        .max_w(px(360.0))
+                        .child(TextView::markdown(id, content.to_string()).selectable(true)),
+                ),
+            );
+        } else {
+            let mut body = MessageContent::new().child(self.reply_text(id, idx, content, cx));
+            if self.quote.as_ref().is_some_and(|(at, _)| *at == idx) {
+                body = body.child(h_flex().child(quote_button(idx, cx)));
+            }
+            message = message.content(body);
+        }
+        message
     }
-    col = col.child(bubble);
-    col
+
+    /// A stored reply's text: selectable, and parsed by a state the panel
+    /// owns rather than one the text view keeps to itself. That lets the
+    /// panel stand a skeleton in while a long reply is still parsed in the
+    /// background (its height is not final until then), and hear where the
+    /// reader's selection settles, so the message can offer to quote it.
+    /// `idx` is the message the text belongs to.
+    fn reply_text(
+        &self,
+        id: ElementId,
+        idx: usize,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        // The lookup's borrow ends before the arm that inserts runs.
+        let known = self.reply_states.borrow().get(&id).cloned();
+        let state = match known {
+            Some(state) => state.clone(),
+            None => {
+                let state = cx.new(|cx| TextViewState::markdown(text, cx));
+                self.reply_states
+                    .borrow_mut()
+                    .insert(id.clone(), state.clone());
+                state
+            }
+        };
+        state.update(cx, |state, cx| state.set_text(text, cx));
+        // The state notifies once the parse lands, which brings this row
+        // back with the text in place of the skeleton.
+        if state.read(cx).is_parsing() {
+            return v_flex()
+                .w_full()
+                .py_1p5()
+                .gap_2()
+                .child(Skeleton::new().w(relative(0.92)).h_5())
+                .child(Skeleton::new().w(relative(0.78)).h_5())
+                .child(Skeleton::new().w(relative(0.45)).h_5())
+                .into_any_element();
+        }
+        let weak = cx.weak_entity();
+        gpui_base::text::TextView::new(&state)
+            // The full width of its row, as a reply's text has always run:
+            // the kit's message content keeps its children to their own
+            // width, which would leave a code block hugging its lines.
+            .w_full()
+            .selectable(true)
+            .on_selection_change(move |selection, _, cx| {
+                let selected = selection
+                    .map(|selection| selection.text.trim().to_string())
+                    .filter(|text| !text.is_empty());
+                weak.update(cx, |this, cx| {
+                    let next = selected.map(|text| (idx, text));
+                    if this.quote != next {
+                        this.quote = next;
+                        cx.notify();
+                    }
+                })
+                .ok();
+            })
+            .into_any_element()
+    }
+
+    /// Put the selected reply text into the input as a quoted block, ready
+    /// for the follow-up question, and focus the input.
+    fn quote_into_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((_, text)) = self.quote.take() else {
+            return;
+        };
+        let mut block = String::new();
+        for line in text.lines() {
+            block.push_str("> ");
+            block.push_str(line);
+            block.push('\n');
+        }
+        block.push('\n');
+        let input = self.active_input().clone();
+        input.update(cx, |input, cx| {
+            input.insert(block, window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    /// The before/after of a text edit, as the kit's diff view: a patch of
+    /// the text's lines for an edit, the bare headers for inserted text —
+    /// which the view takes as its cue to show the text under a 「新插入」
+    /// notice. The view's state is built once per step and kept.
+    fn text_edit_diff(
+        &self,
+        key: (usize, usize),
+        edit: &TextEdit,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        // The lookup's borrow ends before the arm that inserts runs.
+        let known = self.diff_states.borrow().get(&key).cloned();
+        let state = match known {
+            Some(state) => state.clone(),
+            None => {
+                let patch = match &edit.old {
+                    Some(old) => text_edit_patch(old, &edit.new),
+                    None => text_insert_patch(),
+                };
+                let files = DiffFile::parse(&patch).unwrap_or_default();
+                // Character by character: a line of Chinese has no words
+                // for a word-level comparison to find.
+                let state = cx.new(|cx| {
+                    DiffState::new(files, cx).with_inline_unit(Some(DiffInlineUnit::Character))
+                });
+                self.diff_states.borrow_mut().insert(key, state.clone());
+                state
+            }
+        };
+        let mut diff = Diff::new(&state)
+            // Canvas text is prose: no syntax colours, and no header pinned
+            // over a view that is only as tall as what it shows.
+            .syntax_highlight(false)
+            .sticky_header(false)
+            .hunk_separator(DiffHunkSeparator::Simple)
+            .mt_1()
+            .h(text_edit_view_height(edit, window, cx));
+        if edit.old.is_none() {
+            let text = edit.new.clone();
+            diff = diff.notice(move |_, _, cx| Some(insert_notice(&text, cx)));
+        }
+        diff.into_any_element()
+    }
 }
 
-/// Quiet header action: bare text that darkens on hover — no button chrome.
-fn header_action(label: &'static str, cx: &App) -> Stateful<Div> {
+/// What the diff view shows for text the op inserted, in place of rows: the
+/// text itself, under a label. Every line is a 20px row of its own, so an
+/// empty one still takes its place and the view can be sized for it.
+fn insert_notice(text: &str, cx: &App) -> impl IntoElement {
     let theme = crate::theme::chrome(cx);
-    div()
-        .id(label)
-        .px_1()
-        .py(px(2.0))
-        .text_xs()
-        .text_color(theme.muted_foreground)
-        .hover(|s| s.text_color(theme.foreground))
-        .cursor_pointer()
-        .child(label)
+    fn row(child: impl IntoElement) -> Div {
+        div().h_5().flex().items_center().child(child)
+    }
+    v_flex()
+        .w_full()
+        .px_3()
+        .py_2()
+        .gap_0p5()
+        .text_sm()
+        .text_color(theme.foreground)
+        .child(row(div()
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .child("新插入")))
+        .children(
+            text.split('\n')
+                .map(|line| row(div().child(line.to_string()))),
+        )
+}
+
+/// The offer under a reply the reader selected text in.
+fn quote_button(idx: usize, cx: &mut Context<AiPanel>) -> Button {
+    Button::new(ElementId::named_usize("quote-followup", idx))
+        .xsmall()
+        .outline()
+        .label("引用追问")
+        .tooltip("把选中的内容填进输入框")
+        // On mouse-down, not click, and kept from the rest of the tree: a
+        // press anywhere else clears the selection, and the button leaves
+        // with it — long before the press is released.
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, window, cx| {
+                cx.stop_propagation();
+                this.quote_into_input(window, cx);
+            }),
+        )
+}
+
+/// The one toggle a single group has checked, if any.
+fn only_checked(next: &[bool]) -> Option<usize> {
+    next.iter().position(|checked| *checked)
 }
 
 /// Map an internal rig tool name to a short Chinese label for the live status.
@@ -2307,6 +2510,49 @@ fn update_change_preview(args: &serde_json::Value) -> String {
         parts.extend([stroke, fill].into_iter().flatten());
     }
     parts.join(" ")
+}
+
+/// An expanded tool step's body: its description, and under it — for a text
+/// edit that went through — the before/after of the text.
+fn tool_body(detail: impl IntoElement, diff: Option<AnyElement>) -> AnyElement {
+    match diff {
+        Some(diff) => v_flex()
+            .w_full()
+            .child(detail)
+            .child(diff)
+            .into_any_element(),
+        None => detail.into_any_element(),
+    }
+}
+
+/// How tall the before/after view must be to show a text edit whole, from
+/// what the kit lays out: a 1px border on each side; the file header — 4px
+/// above and below one line of its text, and a 1px rule under it; then, per
+/// hunk, a 4px divider and one row per line, a row being 1.6× the code
+/// type's size. Inserted text shows in a notice instead: 8px above and
+/// below, a 20px label, and a 20px line per line of the text, 2px apart.
+/// Capped like any step body: a longer edit scrolls inside the view.
+///
+/// The view cannot be left to take its content's height. Its body is a
+/// `flex_1` region, which a column only as tall as its content gives no room
+/// to, and the view closes up to its border.
+fn text_edit_view_height(edit: &TextEdit, window: &Window, cx: &App) -> Pixels {
+    let rem = window.rem_size();
+    let row = rem * (f32::from(cx.theme().mono_font_size) / 16.0) * 1.6;
+    let header = px(9.0)
+        + window
+            .text_style()
+            .line_height
+            .to_pixels(AbsoluteLength::Pixels(rem * 0.875), rem);
+    let body: Pixels = match &edit.old {
+        Some(old) => text_edit_hunks(old, &edit.new)
+            .into_iter()
+            .fold(px(0.0), |height, (removed, added)| {
+                height + px(4.0) + row * (removed + added) as f32
+            }),
+        None => px(28.0) + px(22.0) * edit.new.split('\n').count() as f32,
+    };
+    (px(2.0) + header + body).min(px(STEP_BODY_MAX_H))
 }
 
 /// Which flavor of expanded body a step shows — reasoning text, or a tool-call
@@ -2516,13 +2762,22 @@ fn step_toggle<B: IntoElement>(
             .group_hover(group.clone(), |s| s.opacity(1.0))
             .child(if open { "▾" } else { "▸" }),
     );
-    header = header.on_click(on_click);
-    let mut wrapper = div().flex().flex_col().gap_1().w_full();
-    wrapper = wrapper.child(header);
-    if let Some(body) = body {
-        wrapper = wrapper.child(body);
+    // The kit's Collapsible holds the body: while closed it leaves the body
+    // out entirely, and without a motion id it opens with no animation — the
+    // transcript is a virtual list that measures its rows, so no height may
+    // be in flight.
+    // `test_support` comes last: under the driver feature it wraps the
+    // element it observes.
+    let header = header.aria_expanded(open).on_click(on_click);
+    let region = Collapsible::new()
+        .open(open)
+        .gap_1()
+        .w_full()
+        .child(header.test_support());
+    match body {
+        Some(body) => region.content(body).into_any_element(),
+        None => region.into_any_element(),
     }
-    wrapper
 }
 
 /// Format a color JSON value (`0xRRGGBB` integer) as `#RRGGBB`, if present.
@@ -2730,9 +2985,16 @@ fn push_style(out: &mut String, style: Option<&serde_json::Value>) {
 #[cfg(test)]
 mod tests {
     use super::{
-        streaming_status_text, tool_body_text, tool_call_detail, tool_chip_preview, tool_header,
-        tool_op, ToolOp,
+        only_checked, streaming_status_text, tool_body_text, tool_call_detail, tool_chip_preview,
+        tool_header, tool_op, ToolOp,
     };
+
+    #[test]
+    fn a_single_group_reports_its_checked_toggle_if_any() {
+        assert_eq!(only_checked(&[false, true, false]), Some(1));
+        // Clicking the toggle that was checked leaves none checked.
+        assert_eq!(only_checked(&[false, false, false]), None);
+    }
 
     #[test]
     fn use_skill_step_shows_skill_name() {
@@ -2916,6 +3178,7 @@ mod tests {
                     error: false,
                     id: "1".into(),
                     result: String::new(),
+                    text_edit: None,
                 }
             ],
             ""

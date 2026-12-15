@@ -22,8 +22,8 @@ use serde_json::Value;
 
 use super::agent::{next_tool_id, AgentEvent};
 use super::canvas_ops::{
-    de_color, de_style, CanvasOp, CanvasOpError, CanvasOpErrorCode, CanvasOpOutcome, CanvasStyle,
-    OpMindmapNode, OpPoint, OpTextAlign,
+    de_color, de_style, CanvasOp, CanvasOpError, CanvasOpErrorCode, CanvasOpOutcome, CanvasOpReply,
+    CanvasStyle, OpMindmapNode, OpPoint, OpTextAlign,
 };
 use super::client::ChatMessage;
 
@@ -208,17 +208,19 @@ async fn run_canvas_op(
         pre_assigned_id,
         reply: tx,
     });
-    let outcome: CanvasOpOutcome = rx
-        .await
-        .unwrap_or_else(|_| Err(CanvasOpError::internal("画布操作被取消（应用已关闭）")));
-    let (is_error, message) = match &outcome {
-        Ok(msg) => (false, msg.clone()),
-        Err(e) => (true, e.message.clone()),
+    let CanvasOpReply { outcome, text_edit } = rx.await.unwrap_or_else(|_| {
+        CanvasOpReply::new(Err(CanvasOpError::internal("画布操作被取消（应用已关闭）")))
+    });
+    // A failed op changed nothing, so its text edit is dropped with it.
+    let (is_error, message, text_edit) = match &outcome {
+        Ok(msg) => (false, msg.clone(), text_edit),
+        Err(e) => (true, e.message.clone(), None),
     };
     let _ = events.unbounded_send(AgentEvent::ToolResult {
         id,
         result: message,
         is_error,
+        text_edit,
     });
     outcome.map_err(ToolError::from_op)
 }
@@ -241,6 +243,7 @@ async fn fail_tool(
         id,
         result: err.message.clone(),
         is_error: true,
+        text_edit: None,
     });
     Err(err)
 }
@@ -1611,6 +1614,7 @@ impl Tool for UseSkillTool {
                         id,
                         result: result.clone(),
                         is_error: false,
+                        text_edit: None,
                     });
                     Ok(result)
                 }
@@ -1623,6 +1627,7 @@ impl Tool for UseSkillTool {
                         id,
                         result: msg.clone(),
                         is_error: true,
+                        text_edit: None,
                     });
                     Err(ToolError::not_found(msg))
                 }
@@ -1902,6 +1907,7 @@ impl Tool for SaveTemplateTool {
                         id,
                         result: e.message.clone(),
                         is_error: true,
+                        text_edit: None,
                     });
                     return Err(ToolError::from_op(e));
                 }
@@ -1933,6 +1939,7 @@ impl Tool for SaveTemplateTool {
                         id,
                         result: msg.clone(),
                         is_error: false,
+                        text_edit: None,
                     });
                     Ok(msg)
                 }
@@ -1941,6 +1948,7 @@ impl Tool for SaveTemplateTool {
                         id,
                         result: e.clone(),
                         is_error: true,
+                        text_edit: None,
                     });
                     Err(ToolError {
                         code: CanvasOpErrorCode::Internal,
@@ -2052,6 +2060,7 @@ impl Tool for StampTemplateTool {
                     id,
                     result: msg.clone(),
                     is_error: true,
+                    text_edit: None,
                 });
                 Err(ToolError::not_found(msg))
             };
@@ -2073,6 +2082,7 @@ impl Tool for StampTemplateTool {
                         id,
                         result: e.clone(),
                         is_error: true,
+                        text_edit: None,
                     });
                     return Err(ToolError::invalid_args(e));
                 }
@@ -2094,6 +2104,7 @@ impl Tool for StampTemplateTool {
                 id,
                 result: message.clone(),
                 is_error,
+                text_edit: None,
             });
             outcome
                 .map(|m| format!("已放置模板「{}」×{n} 个元素。{m}", template.name))
@@ -2153,6 +2164,7 @@ impl Tool for ListTemplatesTool {
                 id,
                 result: result.clone(),
                 is_error: false,
+                text_edit: None,
             });
             Ok(result)
         }
@@ -2418,6 +2430,7 @@ impl Tool for SpeechBubbleTool {
                 id,
                 result: message.clone(),
                 is_error,
+                text_edit: None,
             });
             outcome
                 .map(|m| {
@@ -2848,7 +2861,7 @@ mod tests {
             match event {
                 AgentEvent::CanvasOp { reply, .. } => {
                     reply
-                        .send(Ok("已添加文本 id=test1234".to_string()))
+                        .send(CanvasOpReply::new(Ok("已添加文本 id=test1234".to_string())))
                         .expect("reply send");
                     replied = true;
                 }
@@ -2930,7 +2943,9 @@ mod tests {
                     }
                     other => panic!("期望 SetElementPoints，实际 {other:?}"),
                 }
-                let _ = reply.send(Ok("已调整 id=a1b2c3d4 的形状（3 个点）".into()));
+                let _ = reply.send(CanvasOpReply::new(Ok(
+                    "已调整 id=a1b2c3d4 的形状（3 个点）".into(),
+                )));
                 saw_op = true;
             }
         }

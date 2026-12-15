@@ -100,7 +100,7 @@ fn run() -> anyhow::Result<()> {
                     let outcome = eval::apply(&mut canvas, &op, assigned.as_deref())
                         .map_err(boundless::ai::canvas_ops::CanvasOpError::invalid_args);
                     let applied = outcome.is_ok();
-                    let _ = reply.send(outcome);
+                    let _ = reply.send(boundless::ai::canvas_ops::CanvasOpReply::new(outcome));
                     // Refresh the shared snapshot after every applied op —
                     // exactly what the in-app panel does — so list_elements
                     // and update/delete id checks see live state.

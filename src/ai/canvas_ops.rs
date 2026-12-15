@@ -6,6 +6,9 @@
 //! `AiPanel::apply_canvas_op` — the tools themselves never touch the board,
 //! they only send an op through a channel.
 
+use std::fmt::Write as _;
+use std::ops::Range;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -779,9 +782,315 @@ impl std::error::Error for CanvasOpError {}
 /// carrying a category code and a human-readable reason.
 pub type CanvasOpOutcome = Result<String, CanvasOpError>;
 
+/// What a canvas op wrote to a piece of text on the board: the text before
+/// and after. The chat panel shows the two for the step, and the step keeps
+/// them, so a conversation that is opened again still shows what changed.
+/// `old` is `None` when there was no text to replace.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TextEdit {
+    pub old: Option<String>,
+    pub new: String,
+}
+
+/// What the main thread sends a tool waiting on a [`CanvasOp`]: the outcome
+/// the model is told, and what the op did to text (`None` unless it wrote
+/// some).
+#[derive(Debug)]
+pub struct CanvasOpReply {
+    pub outcome: CanvasOpOutcome,
+    pub text_edit: Option<TextEdit>,
+}
+
+impl CanvasOpReply {
+    /// A reply for an op that wrote no text.
+    pub fn new(outcome: CanvasOpOutcome) -> Self {
+        Self {
+            outcome,
+            text_edit: None,
+        }
+    }
+}
+
+/// The text `op` is about to write and the text it replaces. `text_of` reads
+/// an element's text by id and is called only for an `UpdateElement` that
+/// carries text — the one op that overwrites something. `None` for every op
+/// that leaves the board's text alone.
+pub fn text_edit_of(
+    op: &CanvasOp,
+    text_of: impl FnOnce(&str) -> Option<String>,
+) -> Option<TextEdit> {
+    match op {
+        CanvasOp::Text { text, .. } => Some(TextEdit {
+            old: None,
+            new: normalize_text(text.clone()),
+        }),
+        CanvasOp::UpdateElement {
+            id,
+            text: Some(text),
+            ..
+        } => Some(TextEdit {
+            old: text_of(id),
+            new: normalize_text(text.clone()),
+        }),
+        _ => None,
+    }
+}
+
+/// The name the before/after view gives the text it shows.
+pub const TEXT_EDIT_PATH: &str = "画布文本";
+
+/// Lines per side up to which the two texts are compared line by line; past
+/// it the whole text reads as replaced.
+const MAX_DIFF_LINES: usize = 600;
+
+/// A patch for the before/after view of a text edit: a unified diff of `old`
+/// against `new`, line by line and without context lines, so the view shows
+/// only what changed, each line under its real number. Text that did not
+/// change gives the file headers alone.
+pub fn text_edit_patch(old: &str, new: &str) -> String {
+    let a = lines(old);
+    let b = lines(new);
+    let mut patch = format!("--- {TEXT_EDIT_PATH}\n+++ {TEXT_EDIT_PATH}\n");
+    for (removed, added) in line_changes(&a, &b) {
+        // A range with no lines names the line before the insertion point.
+        let start = |range: &Range<usize>| {
+            if range.is_empty() {
+                range.start
+            } else {
+                range.start + 1
+            }
+        };
+        // Writing to a String cannot fail.
+        writeln!(
+            patch,
+            "@@ -{},{} +{},{} @@",
+            start(&removed),
+            removed.len(),
+            start(&added),
+            added.len()
+        )
+        .unwrap();
+        for line in &a[removed.clone()] {
+            patch.push('-');
+            patch.push_str(line);
+            patch.push('\n');
+        }
+        for line in &b[added.clone()] {
+            patch.push('+');
+            patch.push_str(line);
+            patch.push('\n');
+        }
+    }
+    patch
+}
+
+/// The hunks of [`text_edit_patch`] by size: for each, in order, how many
+/// lines of `old` it takes out and how many of `new` it puts in.
+pub fn text_edit_hunks(old: &str, new: &str) -> Vec<(usize, usize)> {
+    let a = lines(old);
+    let b = lines(new);
+    line_changes(&a, &b)
+        .into_iter()
+        .map(|(removed, added)| (removed.len(), added.len()))
+        .collect()
+}
+
+/// The patch for text the op inserted: the file headers alone, which the
+/// before/after view takes as its cue to show the text as new.
+pub fn text_insert_patch() -> String {
+    format!("--- {TEXT_EDIT_PATH}\n+++ {TEXT_EDIT_PATH}\n")
+}
+
+/// `text` as lines; empty text has none (a lone empty line would otherwise
+/// read as a line removed).
+fn lines(text: &str) -> Vec<&str> {
+    if text.is_empty() {
+        Vec::new()
+    } else {
+        text.split('\n').collect()
+    }
+}
+
+/// The runs of lines that differ between `a` and `b`, in order: for each, the
+/// lines of `a` it replaces and the lines of `b` it puts in their place
+/// (either may be empty). Equal lines are left out, however many there are.
+fn line_changes(a: &[&str], b: &[&str]) -> Vec<(Range<usize>, Range<usize>)> {
+    if a.len() > MAX_DIFF_LINES || b.len() > MAX_DIFF_LINES {
+        return if a == b {
+            Vec::new()
+        } else {
+            vec![(0..a.len(), 0..b.len())]
+        };
+    }
+    // common[i][j] is the length of the longest common subsequence of
+    // a[i..] and b[j..].
+    let (n, m) = (a.len(), b.len());
+    let mut common = vec![0u32; (n + 1) * (m + 1)];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            common[i * (m + 1) + j] = if a[i] == b[j] {
+                common[(i + 1) * (m + 1) + j + 1] + 1
+            } else {
+                common[(i + 1) * (m + 1) + j].max(common[i * (m + 1) + j + 1])
+            };
+        }
+    }
+    let mut runs = Vec::new();
+    // Where the run being collected starts in both texts.
+    let mut run: Option<(usize, usize)> = None;
+    let (mut i, mut j) = (0, 0);
+    while i < n || j < m {
+        if i < n && j < m && a[i] == b[j] {
+            if let Some((si, sj)) = run.take() {
+                runs.push((si..i, sj..j));
+            }
+            i += 1;
+            j += 1;
+        } else if j == m || (i < n && common[(i + 1) * (m + 1) + j] >= common[i * (m + 1) + j + 1])
+        {
+            // A line of `a` goes: dropping it keeps at least as much in
+            // common as skipping a line of `b` would.
+            run = run.or(Some((i, j)));
+            i += 1;
+        } else {
+            run = run.or(Some((i, j)));
+            j += 1;
+        }
+    }
+    if let Some((si, sj)) = run {
+        runs.push((si..n, sj..m));
+    }
+    runs
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_edit_patch_shows_only_changed_lines() {
+        let patch = text_edit_patch(
+            "会议安排\n周一 9:00\n三楼会议室",
+            "会议安排\n周二 10:00\n三楼会议室",
+        );
+        assert_eq!(
+            patch,
+            "--- 画布文本\n+++ 画布文本\n@@ -2,1 +2,1 @@\n-周一 9:00\n+周二 10:00\n"
+        );
+    }
+
+    #[test]
+    fn text_edit_patch_names_the_line_before_an_insertion() {
+        assert_eq!(
+            text_edit_patch("a", "a\nb\nc"),
+            "--- 画布文本\n+++ 画布文本\n@@ -1,0 +2,2 @@\n+b\n+c\n"
+        );
+        assert_eq!(
+            text_edit_patch("a\nb\nc", "a"),
+            "--- 画布文本\n+++ 画布文本\n@@ -2,2 +1,0 @@\n-b\n-c\n"
+        );
+        // Empty old text inserts before the first line.
+        assert_eq!(
+            text_edit_patch("", "x\ny"),
+            "--- 画布文本\n+++ 画布文本\n@@ -0,0 +1,2 @@\n+x\n+y\n"
+        );
+        // Nothing changed: the headers alone.
+        assert_eq!(text_edit_patch("same\n", "same\n"), text_insert_patch());
+        // The hunks by size, for sizing the view. A line replaced and the
+        // lines appended after it are one hunk.
+        assert_eq!(
+            text_edit_hunks("t1\nkeep\nt2", "T1\nkeep\nT2\nx\ny\nz"),
+            [(1, 1), (1, 4)]
+        );
+        assert!(text_edit_hunks("same", "same").is_empty());
+    }
+
+    #[test]
+    fn text_edit_patch_separates_runs_and_keeps_empty_lines() {
+        // A trailing newline is a line of its own.
+        assert_eq!(
+            text_edit_patch("a\nb", "a\nb\n"),
+            "--- 画布文本\n+++ 画布文本\n@@ -2,0 +3,1 @@\n+\n"
+        );
+        assert_eq!(
+            text_edit_patch("t1\nkeep\nt2", "T1\nkeep\nT2"),
+            "--- 画布文本\n+++ 画布文本\n@@ -1,1 +1,1 @@\n-t1\n+T1\n@@ -3,1 +3,1 @@\n-t2\n+T2\n"
+        );
+    }
+
+    #[test]
+    fn text_edit_patch_reads_as_a_diff() {
+        use gpui_component::diff::DiffFile;
+        let files = DiffFile::parse(&text_edit_patch("a\nb\nc", "a\nB\nc\nd")).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!((files[0].additions(), files[0].deletions()), (2, 1));
+        assert_eq!(files[0].source_lines().count(), 3);
+        assert_eq!(files[0].path(), TEXT_EDIT_PATH);
+        // Inserted text: the headers alone, which the viewer shows as a
+        // notice in place of rows.
+        let files = DiffFile::parse(&text_insert_patch()).unwrap();
+        assert_eq!(files[0].source_lines().count(), 0);
+        assert!(!files[0].has_changes());
+        // A text past the line-by-line limit reads as replaced whole.
+        let long = (0..=MAX_DIFF_LINES)
+            .map(|i| format!("l{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let files = DiffFile::parse(&text_edit_patch(&long, &format!("{long}\nmore"))).unwrap();
+        assert!(files[0].has_changes());
+    }
+
+    #[test]
+    fn text_edit_of_covers_the_two_text_writing_ops() {
+        let text = CanvasOp::Text {
+            x: 0.0,
+            y: 0.0,
+            text: "标题\\n副标题".into(),
+            font_size: None,
+            align: None,
+            font_family: None,
+            wrap_width: None,
+            anchor: None,
+            style: CanvasStyle::default(),
+        };
+        // Normalized the way the board normalizes what it draws.
+        assert_eq!(
+            text_edit_of(&text, |_| panic!("a new text replaces nothing")),
+            Some(TextEdit {
+                old: None,
+                new: "标题\n副标题".into()
+            })
+        );
+        let update = CanvasOp::UpdateElement {
+            id: "a1b2c3d4".into(),
+            x: None,
+            y: None,
+            text: Some("新".into()),
+            style: CanvasStyle::default(),
+            font_size: None,
+        };
+        assert_eq!(
+            text_edit_of(&update, |id| {
+                assert_eq!(id, "a1b2c3d4");
+                Some("旧".into())
+            }),
+            Some(TextEdit {
+                old: Some("旧".into()),
+                new: "新".into()
+            })
+        );
+        // A move, and every op that is not about text, writes none.
+        let move_only = CanvasOp::UpdateElement {
+            id: "a1b2c3d4".into(),
+            x: Some(1.0),
+            y: None,
+            text: None,
+            style: CanvasStyle::default(),
+            font_size: None,
+        };
+        assert!(text_edit_of(&move_only, |_| None).is_none());
+        assert!(text_edit_of(&CanvasOp::Clear, |_| None).is_none());
+    }
 
     #[test]
     fn rect_op_roundtrips() {

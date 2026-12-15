@@ -53,7 +53,13 @@
 //!   it. Then a message goes through the real agent, to a stand-in for the
 //!   model's endpoint on a port of this machine's own: the transcript follows
 //!   the reply as it streams in, leaves a reader who has scrolled up in place
-//!   while the rest arrives, and holds the finished reply at its end.
+//!   while the rest arrives, and holds the finished reply at its end. Last,
+//!   what the panel draws for text: selecting a line of the reply offers to
+//!   quote it, and the quote goes out with the next message; a reply too long
+//!   to parse at once shows a skeleton until the parse lands; an expanded text
+//!   edit shows the line it replaced and the one it put there, whole, and the
+//!   transcript still wheels from over that view; text the agent inserted is
+//!   shown as new, not as a change.
 //!   `chat --break` puts the code block in the first reply instead, which
 //!   must fail the checks on the latest reply. `chat --show` is that panel,
 //!   with the conversation, for a human.
@@ -95,9 +101,9 @@ use boundless::scene::{
 use gpui::{
     div, point, prelude::*, px, rgb, size, AnyWindowHandle, App, AsyncApp, Background, Bounds,
     Corners, Entity, FillOptions, FillRule, IntoElement, Keystroke, Menu, MouseButton,
-    MouseDownEvent, MouseUpEvent, Path, PathBuilder, PathStyle, Pixels, PlatformInput, Point,
-    RenderImage, ScrollDelta, ScrollEvent, Size, TitlebarOptions, Window, WindowBounds,
-    WindowOptions,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Path, PathBuilder, PathStyle, Pixels,
+    PlatformInput, Point, RenderImage, ScrollDelta, ScrollEvent, Size, TitlebarOptions, Window,
+    WindowBounds, WindowOptions,
 };
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -1889,13 +1895,81 @@ fn chat_conversation(slab_in_first: bool) -> String {
 
 /// Puts the conversation into the store, where the explorer finds it.
 fn chat_write_conversation(slab_in_first: bool) {
+    chat_write_session(CHAT_SESSION, chat_conversation(slab_in_first));
+}
+
+/// Puts a conversation into the store under `id`, where the panel finds it
+/// when asked for that session.
+fn chat_write_session(id: &str, body: String) {
     let chat = boundless::ai::store::chat_dir();
     std::fs::create_dir_all(&chat).expect("chat dir");
-    std::fs::write(
-        chat.join(format!("{CHAT_SESSION}.jsonl")),
-        chat_conversation(slab_in_first),
-    )
-    .expect("session");
+    std::fs::write(chat.join(format!("{id}.jsonl")), body).expect("session");
+}
+
+/// `chat_conversation`'s pairs, then one more exchange: `ask`, answered by a
+/// reply made of `steps` alone.
+fn chat_exchange_after(ask: &str, steps: serde_json::Value) -> String {
+    let mut lines = chat_conversation(false);
+    lines.push_str(&serde_json::json!({ "role": "user", "content": ask }).to_string());
+    lines.push('\n');
+    lines.push_str(
+        &serde_json::json!({ "role": "assistant", "content": "", "steps": steps }).to_string(),
+    );
+    lines.push('\n');
+    lines
+}
+
+/// The conversation the before/after check opens: the stored pairs, then a
+/// text edit the agent made, kept the way a tool step keeps it.
+fn chat_edit_conversation() -> String {
+    let steps = [
+        serde_json::json!({ "kind": "reasoning", "text": "把开会时间改到周二。" }),
+        serde_json::json!({
+            "kind": "tool", "name": "update_element",
+            "args": { "id": "aaa00002", "text": "周二 10:00 开会" },
+            "text_edit": { "old": "周一 9:00 开会", "new": "周二 10:00 开会" },
+        }),
+    ];
+    chat_exchange_after("把开会时间改到周二", serde_json::json!(steps))
+}
+
+/// The same for text the agent inserted: there was nothing to replace.
+fn chat_insert_conversation() -> String {
+    let steps = [
+        serde_json::json!({ "kind": "reasoning", "text": "补一行会议纪要。" }),
+        serde_json::json!({
+            "kind": "tool", "name": "draw_text",
+            "args": { "x": 30, "y": 60, "text": "会议纪要" },
+            "text_edit": { "new": "会议纪要" },
+        }),
+    ];
+    chat_exchange_after("加一行会议纪要", serde_json::json!(steps))
+}
+
+/// Lines in the reply that is too long to parse at once (the text view's
+/// limit is 4 KB). Short ones: the probe reads the block by its background
+/// covering most of a row.
+const CHAT_LONG_LINES: usize = 600;
+
+/// The conversation the skeleton check opens: the stored pairs, then a reply
+/// past that limit, so its parse lands a frame after the reply is first shown.
+fn chat_long_conversation() -> String {
+    let block = (0..CHAT_LONG_LINES)
+        .map(|line| format!("let v_{line} = c({line});"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut lines = chat_conversation(false);
+    lines.push_str(&serde_json::json!({ "role": "user", "content": "再写一段长代码" }).to_string());
+    lines.push('\n');
+    lines.push_str(
+        &serde_json::json!({
+            "role": "assistant",
+            "content": format!("长代码来了：\n\n```rust\n{block}\n```\n"),
+        })
+        .to_string(),
+    );
+    lines.push('\n');
+    lines
 }
 
 /// How many requests the model stand-in has answered, and how many pieces of
@@ -1904,9 +1978,17 @@ fn chat_write_conversation(slab_in_first: bool) {
 static CHAT_ANSWERED: AtomicU8 = AtomicU8::new(0);
 static CHAT_CHUNKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// What the stand-in has been asked, latest last: each request's body, so the
+/// probe can read what the panel sent.
+static CHAT_PROMPTS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
 /// Requests the stand-in is to answer: its first answer ends in a tool call,
-/// which the agent runs before asking again; its second is the reply.
+/// which the agent runs before asking again; its second is the reply. The
+/// follow-up the probe sends on a quoted line is answered the same way, as
+/// requests three and four: a turn in which the model calls no tool is
+/// retried by the panel, and the probe would then lose track of its count.
 const CHAT_REQUESTS: u8 = 2;
+const CHAT_FOLLOWUP_FIRST: u8 = 3;
 
 /// A stand-in for the model's endpoint, on a port of this machine's own, so
 /// that the probe can send a message through the real agent. It answers each
@@ -1957,7 +2039,14 @@ fn chat_endpoint() {
                     request.extend_from_slice(&chunk[..n]);
                 }
                 let answered = CHAT_ANSWERED.load(Ordering::SeqCst);
-                chat_answer(&mut stream, answered == 0);
+                CHAT_PROMPTS
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&request).into_owned());
+                chat_answer(
+                    &mut stream,
+                    answered == 0 || answered + 1 == CHAT_FOLLOWUP_FIRST,
+                );
                 CHAT_ANSWERED.store(answered + 1, Ordering::SeqCst);
             }
         }
@@ -2069,7 +2158,9 @@ impl ChatStrip {
             x0: img.width() as i32 - width,
             x1: img.width() as i32,
             y0: (110.0 * scale).round() as i32,
-            y1: img.height() as i32 - (132.0 * scale).round() as i32,
+            // The input box is as tall as its send button makes its toolbar
+            // (24px): the reasoning control beside it used to stand taller.
+            y1: img.height() as i32 - (127.0 * scale).round() as i32,
             scale,
         }
     }
@@ -2151,6 +2242,127 @@ impl ChatStrip {
             }
         }
         n
+    }
+
+    /// The row `logical` px above the transcript's bottom, in device pixels.
+    fn up(&self, logical: f32) -> i32 {
+        self.y1 - self.px(logical)
+    }
+
+    /// The share of the pixels in a box (device pixels) that differ from
+    /// `background` by more than `by` in any channel.
+    fn tinted(
+        &self,
+        img: &image::RgbaImage,
+        background: [i32; 3],
+        x: std::ops::Range<i32>,
+        y: std::ops::Range<i32>,
+        by: i32,
+    ) -> f32 {
+        let mut n = 0;
+        for row in y.clone() {
+            for col in x.clone() {
+                n +=
+                    usize::from(pixel(img, col, row).is_some_and(|c| distance(c, background) > by));
+            }
+        }
+        n as f32 / (y.len() * x.len()).max(1) as f32
+    }
+
+    /// Pixels in a box (device pixels) that stand out from `background`, as
+    /// `ink` counts them.
+    fn ink_rows(
+        &self,
+        img: &image::RgbaImage,
+        background: [i32; 3],
+        x: std::ops::Range<i32>,
+        y: std::ops::Range<i32>,
+    ) -> usize {
+        (y.clone())
+            .flat_map(|row| x.clone().map(move |col| (col, row)))
+            .filter(|&(col, row)| {
+                pixel(img, col, row).is_some_and(|c| distance(c, background) > 40)
+            })
+            .count()
+    }
+
+    /// Pixels in a box (device pixels) within `by` of a colour.
+    fn near(
+        &self,
+        img: &image::RgbaImage,
+        colour: [i32; 3],
+        by: i32,
+        x: std::ops::Range<i32>,
+        y: std::ops::Range<i32>,
+    ) -> usize {
+        (y.clone())
+            .flat_map(|row| x.clone().map(move |col| (col, row)))
+            .filter(|&(col, row)| pixel(img, col, row).is_some_and(|c| distance(c, colour) <= by))
+            .count()
+    }
+
+    /// The first row of a range in which at least 60% of the pixels between
+    /// `x0` and `x1` are the theme's border colour: a box's edge.
+    fn border_row(
+        &self,
+        img: &image::RgbaImage,
+        border: [i32; 3],
+        x: std::ops::Range<i32>,
+        y: std::ops::Range<i32>,
+    ) -> Option<i32> {
+        let need = ((x.end - x.start) as f32 * 0.6) as usize;
+        y.into_iter().find(|&row| {
+            (x.clone())
+                .filter(|&col| pixel(img, col, row).is_some_and(|c| distance(c, border) <= 6))
+                .count()
+                >= need
+        })
+    }
+
+    /// Where one colour other than `background` covers `share` of the width
+    /// between `x0` and `x1` for at least `min_rows` rows on end: each such
+    /// run's first and last row and its colour, top to bottom.
+    fn colour_runs(
+        &self,
+        img: &image::RgbaImage,
+        background: [i32; 3],
+        x: std::ops::Range<i32>,
+        y: std::ops::Range<i32>,
+        share: f32,
+        min_rows: usize,
+    ) -> Vec<(i32, i32, [i32; 3])> {
+        let need = ((x.end - x.start) as f32 * share) as usize;
+        let mut runs: Vec<(i32, i32, [i32; 3])> = Vec::new();
+        // Whether the last row went on the last run: a row without a colour
+        // ends it, and the same colour further down starts another.
+        let mut open = false;
+        for row in y {
+            let mut counts: std::collections::HashMap<[i32; 3], usize> = Default::default();
+            for col in x.clone() {
+                if let Some(c) = pixel(img, col, row).filter(|c| *c != background) {
+                    *counts.entry(c).or_default() += 1;
+                }
+            }
+            let top = counts
+                .iter()
+                .max_by_key(|(_, n)| *n)
+                .filter(|(_, n)| **n >= need)
+                .map(|(colour, _)| *colour);
+            match top {
+                Some(colour) if open && runs.last().is_some_and(|last| last.2 == colour) => {
+                    if let Some(last) = runs.last_mut() {
+                        last.1 = row;
+                    }
+                }
+                Some(colour) => {
+                    runs.push((row, row, colour));
+                    open = true;
+                }
+                None => open = false,
+            }
+        }
+        runs.retain(|run| (run.1 - run.0 + 1) as usize >= min_rows);
+        runs
     }
 
     /// The way back to the latest reply, if it is on screen: the round,
@@ -2279,13 +2491,66 @@ impl ChatProbe<'_> {
         }
     }
 
+    /// Presses at `from`, moves to `to` and releases there, drawing frames
+    /// between as the platform would: a drag, as a selection is made.
+    async fn drag(&mut self, from: Point<Pixels>, to: Point<Pixels>) {
+        self.step(|window, cx| {
+            window.dispatch_event(
+                PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Left,
+                    position: from,
+                    click_count: 1,
+                    ..Default::default()
+                }),
+                cx,
+            )
+        })
+        .await;
+        self.frames(40).await;
+        for step in 1..=4 {
+            let at = from + (to - from) * (step as f32 / 4.0);
+            self.step(|window, cx| {
+                window.dispatch_event(
+                    PlatformInput::MouseMove(MouseMoveEvent {
+                        position: at,
+                        pressed_button: Some(MouseButton::Left),
+                        ..Default::default()
+                    }),
+                    cx,
+                )
+            })
+            .await;
+            self.frames(30).await;
+        }
+        self.step(|window, cx| {
+            window.dispatch_event(
+                PlatformInput::MouseUp(MouseUpEvent {
+                    button: MouseButton::Left,
+                    position: to,
+                    click_count: 1,
+                    ..Default::default()
+                }),
+                cx,
+            )
+        })
+        .await;
+        self.frames(240).await;
+    }
+
     /// Wheels by `dy` logical pixels over the transcript.
     async fn wheel(&mut self, strip: &ChatStrip, dy: f32) {
-        let over = self.at(
+        self.wheel_at(
             strip,
             strip.x0 + strip.px(180.0),
             strip.y0 + strip.px(200.0),
-        );
+            dy,
+        )
+        .await;
+    }
+
+    /// Wheels by `dy` logical pixels with the pointer at a device pixel.
+    async fn wheel_at(&mut self, strip: &ChatStrip, x: i32, y: i32, dy: f32) {
+        let over = self.at(strip, x, y);
         self.step(|window, cx| {
             window.dispatch_event(
                 PlatformInput::Scroll(ScrollEvent {
@@ -2736,7 +3001,325 @@ async fn run_chat(
         keep_chat_frame(&f.img, "finished");
     }
 
+    run_chat_text_views(
+        &mut probe,
+        &board,
+        &strip,
+        background,
+        border,
+        &mut report,
+        min,
+    )
+    .await;
+
     u8::from(report.failed > 0)
+}
+
+/// What the panel draws for text, once the streaming checks are done: the
+/// offer to quote a selection, the skeleton under a reply still being parsed,
+/// and the before/after view of a text edit. Every step here reads the
+/// transcript's last rows, which the list keeps at its end.
+#[allow(clippy::too_many_arguments)]
+async fn run_chat_text_views(
+    probe: &mut ChatProbe<'_>,
+    board: &Entity<BoardView>,
+    strip: &ChatStrip,
+    background: [i32; 3],
+    border: [i32; 3],
+    report: &mut Report,
+    min: usize,
+) {
+    // Where the last row's content ends; where its last control is centred (a
+    // step's header, or the quote offer); and where text in a row starts.
+    let row_bottom = strip.y1 - strip.px(12.0);
+    let last_control = strip.y1 - strip.px(26.0);
+    let left = strip.x0 + strip.px(20.0);
+    let open_session = |session: &'static str| {
+        let board = board.clone();
+        move |window: &mut Window, cx: &mut App| {
+            board.update(cx, |view, cx| {
+                view.open_session(CHAT_BOARD.into(), session.into(), window, cx)
+            })
+        }
+    };
+
+    // The reply's code block fills the transcript, so a line of it is what
+    // there is to select: the eleventh, dragged across from inside the
+    // block's left edge to past its last glyph. The block ends a transcript
+    // gap above the input; the glyphs of its last line are centred 24px
+    // above that end, and its lines are 20.86px apart (13px type at 1.6):
+    // nineteen lines up from there is the middle of the eleventh.
+    let line = strip.y1 - strip.px(16.0 + 24.0 + 19.0 * 20.86);
+    let typed_line = "let value_10 = compute(10);";
+    probe
+        .drag(
+            probe.at(strip, left + strip.px(12.0), line),
+            probe.at(strip, left + strip.px(230.0), line),
+        )
+        .await;
+    let (offered, quoted) = match probe.frame(strip, background, 300).await {
+        Some(f) => {
+            keep_chat_frame(&f.img, "selected");
+            // The offer is an outlined button the width of its label, added
+            // under the reply, pushing the code block up by its height. What
+            // is left in the box under the reply is the button's ring — the
+            // theme's border colour, all round it — where the block's left
+            // edge alone used to run.
+            let ring = strip.near(
+                &f.img,
+                border,
+                8,
+                left..left + strip.px(110.0),
+                strip.up(46.0)..strip.up(17.0),
+            );
+            let offered = format!("{ring} border-coloured pixels stand in the box under the reply");
+            let quoted = ring >= 60;
+            (offered, quoted)
+        }
+        None => (String::from("no frame after the selection"), false),
+    };
+    report.check(
+        "selecting a line of the reply offers to quote it",
+        quoted,
+        offered,
+    );
+
+    // The offer fills in the selection on its press, and focuses the input;
+    // what is typed next follows it, and goes out with the message.
+    let follow_up = "接着画";
+    probe
+        .click(probe.at(strip, left + strip.px(28.0), last_control))
+        .await;
+    for ch in follow_up.chars() {
+        probe
+            .key(Keystroke {
+                key: String::new(),
+                key_char: Some(ch.to_string()),
+                ..Default::default()
+            })
+            .await;
+    }
+    probe
+        .key(Keystroke {
+            key: "enter".into(),
+            ..Default::default()
+        })
+        .await;
+    // The stand-in's third answer is the message having gone out.
+    let until = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < until && CHAT_ANSWERED.load(Ordering::SeqCst) < CHAT_FOLLOWUP_FIRST {
+        probe.frames(100).await;
+    }
+    let sent = CHAT_PROMPTS
+        .lock()
+        .unwrap()
+        .last()
+        .cloned()
+        .unwrap_or_default();
+    let quote = format!("> {typed_line}");
+    report.check(
+        "the quoted line goes out with the follow-up",
+        CHAT_ANSWERED.load(Ordering::SeqCst) >= CHAT_FOLLOWUP_FIRST
+            && sent.contains(quote.as_str())
+            && sent.contains(follow_up),
+        format!(
+            "{} answers from the stand-in; its latest request {} the quoted line and {} the follow-up",
+            CHAT_ANSWERED.load(Ordering::SeqCst),
+            if sent.contains(quote.as_str()) { "holds" } else { "lacks" },
+            if sent.contains(follow_up) { "holds" } else { "lacks" }
+        ),
+    );
+    // Let that turn's reply finish: switching sessions is refused while one
+    // streams.
+    let mut idle = 0;
+    let mut chunks = CHAT_CHUNKS.load(Ordering::SeqCst);
+    let until = Instant::now() + Duration::from_secs(30);
+    while idle < 4 && Instant::now() < until {
+        probe.frames(200).await;
+        let now = CHAT_CHUNKS.load(Ordering::SeqCst);
+        idle = if now == chunks { idle + 1 } else { 0 };
+        chunks = now;
+    }
+
+    // A reply past what the text view parses at once. The frame it first
+    // appears in cannot hold its text yet: a skeleton stands in where the
+    // reply's first lines go.
+    chat_write_session("probe-long", chat_long_conversation());
+    probe.step(open_session("probe-long")).await;
+    let first = probe.frames(5).await;
+    let filled = first.as_ref().map(|img| {
+        strip.tinted(
+            img,
+            background,
+            strip.x0 + strip.px(18.0)..strip.x0 + strip.px(110.0),
+            strip.up(56.0)..strip.up(18.0),
+            4,
+        )
+    });
+    if let Some(img) = &first {
+        keep_chat_frame(img, "skeleton");
+    }
+    report.check(
+        "a reply too long to parse at once shows a skeleton meanwhile",
+        filled.is_some_and(|share| share >= 0.6),
+        format!(
+            "{:.0}% of the reply's first lines' place is filled, want 60%",
+            filled.unwrap_or(0.0) * 100.0
+        ),
+    );
+    let parsed = probe.frame(strip, background, 800).await;
+    report.check(
+        "…and its text once the parse lands",
+        parsed.as_ref().is_some_and(|f| f.slab >= min),
+        format!(
+            "code block spans {} rows, want at least {min}",
+            parsed.as_ref().map_or(0, |f| f.slab)
+        ),
+    );
+    if let Some(f) = &parsed {
+        keep_chat_frame(&f.img, "parsed");
+    }
+
+    // What a replaced line and its replacement are painted with: the theme's
+    // red and green at 12% over the view's background.
+    let tints = probe
+        .step(|_, cx| {
+            let theme = boundless::theme::chrome(cx);
+            let over = |status: [i32; 3]| {
+                let base = rgb8(theme.background);
+                std::array::from_fn(|i| {
+                    (base[i] as f32 * 0.88 + status[i] as f32 * 0.12).round() as i32
+                })
+            };
+            (over(rgb8(theme.danger)), over(rgb8(theme.success)))
+        })
+        .await
+        .unwrap_or_default();
+    let view = left + strip.px(24.0)..strip.x1 - strip.px(40.0);
+    let over_view = strip.up(220.0)..row_bottom;
+
+    // A text edit, expanded: its step's header is the transcript's last row.
+    chat_write_session("probe-edit", chat_edit_conversation());
+    probe.step(open_session("probe-edit")).await;
+    probe.frame(strip, background, 800).await;
+    probe
+        .click(probe.at(strip, left + strip.px(60.0), last_control))
+        .await;
+    let open = probe.frame(strip, background, 400).await;
+    let runs = open
+        .as_ref()
+        .map(|f| strip.colour_runs(&f.img, background, view.clone(), over_view.clone(), 0.6, 12));
+    // Each line is one row of the view, about 21px; a run shorter than that
+    // is a row cut off by a view that did not grow to fit.
+    let row = |run: &(i32, i32, [i32; 3]), colour: [i32; 3]| {
+        distance(run.2, colour) <= 4 && (18..=24).contains(&(run.1 - run.0 + 1))
+    };
+    let removed = runs
+        .as_ref()
+        .and_then(|runs| runs.iter().position(|run| row(run, tints.0)));
+    let added = runs
+        .as_ref()
+        .and_then(|runs| runs.iter().position(|run| row(run, tints.1)));
+    // The view is a box with a 1px frame: its bottom edge comes right under
+    // the added line, or the line is cut off by a view left too short.
+    let edge = added.zip(runs.as_ref()).and_then(|(added, runs)| {
+        let last = runs[added].1;
+        strip.border_row(
+            &open.as_ref()?.img,
+            border,
+            view.clone(),
+            last + 1..last + 5,
+        )
+    });
+    report.check(
+        "an expanded text edit shows the line it replaced, then the one it put there, whole",
+        removed.is_some() && added.is_some_and(|added| added > removed.unwrap()) && edge.is_some(),
+        format!(
+            "runs of one colour over the view, top to bottom: {:?}; a replaced line is {} and an added one {}; the view's bottom edge {}",
+            runs.as_deref().unwrap_or(&[]),
+            rgb_text(tints.0),
+            rgb_text(tints.1),
+            edge.map_or_else(|| "is not right under the added line".into(), |y| format!("is on row {y}"))
+        ),
+    );
+    if let Some(f) = &open {
+        keep_chat_frame(&f.img, "edit-open");
+    }
+    // The view is only as tall as what it shows, so a wheel over it has
+    // nothing of its own to move: the transcript should go instead.
+    probe
+        .wheel_at(strip, strip.x0 + strip.px(180.0), strip.up(70.0), 300.0)
+        .await;
+    let moved = probe.frame(strip, background, 400).await;
+    let button = moved
+        .as_ref()
+        .and_then(|f| strip.jump_button(&f.img, border));
+    report.check(
+        "the transcript still wheels from over the before/after view",
+        button.is_some(),
+        format!(
+            "the way back: {}",
+            button.map_or_else(
+                || "not on screen".into(),
+                |(x, y)| format!("centred at ({x}, {y})")
+            )
+        ),
+    );
+    if let Some(f) = &moved {
+        keep_chat_frame(&f.img, "edit-wheeled");
+    }
+
+    // Text the agent inserted: the view shows it under a notice instead of
+    // lines, so there is no replaced line and no added one.
+    chat_write_session("probe-insert", chat_insert_conversation());
+    probe.step(open_session("probe-insert")).await;
+    probe.frame(strip, background, 800).await;
+    probe
+        .click(probe.at(strip, left + strip.px(60.0), last_control))
+        .await;
+    let open = probe.frame(strip, background, 400).await;
+    let ink = open.as_ref().map(|f| {
+        strip.ink_rows(
+            &f.img,
+            background,
+            left + strip.px(12.0)..strip.x1 - strip.px(40.0),
+            strip.up(130.0)..strip.up(22.0),
+        )
+    });
+    let runs = open
+        .as_ref()
+        .map(|f| strip.colour_runs(&f.img, background, view.clone(), over_view, 0.6, 12));
+    let tinted =
+        |run: &(i32, i32, [i32; 3])| distance(run.2, tints.0) <= 4 || distance(run.2, tints.1) <= 4;
+    // The notice ends 8px below its last line of text, and the view's frame
+    // comes right after.
+    let text = left + strip.px(12.0)..strip.x1 - strip.px(40.0);
+    let last_ink = open.as_ref().and_then(|f| {
+        (strip.up(130.0)..row_bottom)
+            .rev()
+            .find(|&y| strip.ink_rows(&f.img, background, text.clone(), y..y + 1) > 0)
+    });
+    let edge = last_ink
+        .zip(open.as_ref())
+        .and_then(|(y, f)| strip.border_row(&f.img, border, view.clone(), y + 4..y + 13));
+    report.check(
+        "text the agent inserted shows as new, not as a change",
+        ink.is_some_and(|n| n > 150)
+            && runs.as_ref().is_none_or(|runs| !runs.iter().any(tinted))
+            && edge.is_some(),
+        format!(
+            "{} ink pixels under the step, {} runs of a line's colour, the view's bottom edge {}",
+            ink.unwrap_or(0),
+            runs.as_ref().map_or(0, Vec::len),
+            edge.map_or_else(
+                || "is not right under the text".into(),
+                |y| format!("is on row {y}, the last text on {last_ink:?}")
+            )
+        ),
+    );
+    if let Some(f) = &open {
+        keep_chat_frame(&f.img, "insert-open");
+    }
 }
 
 // --- app ---------------------------------------------------------------------
