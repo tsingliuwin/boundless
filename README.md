@@ -56,7 +56,7 @@ Excalidraw 风格的无限手绘白板，AI 智能体直接在画布上作画。
 
 ## 从源码构建
 
-需要 **Rust nightly**（版本见 [rust-toolchain.toml](rust-toolchain.toml)）：GPUI 的 `gpui-pre` 快照用了 unstable 的 `std::hint::cold_path`，stable 工具链编译不过。
+需要 **Rust nightly**（版本见 [rust-toolchain.toml](rust-toolchain.toml)）：GPUI 快照用了 unstable 的 `std::hint::cold_path`，stable 工具链编译不过。
 
 ```sh
 cargo run              # 开发构建
@@ -64,7 +64,7 @@ cargo test             # 单元 + 集成测试
 cargo build --release  # 发布构建
 ```
 
-- GPUI 走 crates.io 上的 `gpui-pre` 快照（`=0.3.11`）加 `gpui-component` 0.9 组件库；早先内嵌的 `vendor/gpui` 触摸板捏合补丁已随 crate 改名退役（见 [Cargo.toml](Cargo.toml) 末尾注释），若 macOS 捏合缩放回归需重新移植
+- GPUI 走 crates.io 上的 `gpui` 快照（`=0.3.0`，gpui-kit 1.0 起恢复了这个名字，此前叫 `gpui-pre`）加 `gpui-component` 1.0 组件库，两者必须配套升级；早先内嵌的 `vendor/gpui` 触摸板捏合补丁已随 crate 改名退役（见 [Cargo.toml](Cargo.toml) 末尾注释），若 macOS 捏合缩放回归需重新移植
 - Windows 安装器：NSIS 脚本 `installer/installer.nsi`
 - macOS 打包：`scripts/package-macos.sh`
 - 评测 harness：`cargo run --example slides_eval`（另有 `blackboard_eval` / `mindmap_eval`）

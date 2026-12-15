@@ -1,4 +1,5 @@
-# gpui-pre (Zed snapshots) uses unstable std::hint::cold_path, so the whole
-# workspace builds on nightly. CI workflows install the matching channel.
+# gpui (the Zed snapshot on crates.io) uses unstable std::hint::cold_path, so
+# the whole workspace builds on nightly. CI workflows install the matching
+# channel.
 [toolchain]
 channel = "nightly"
