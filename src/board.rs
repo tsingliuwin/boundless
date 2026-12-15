@@ -2,6 +2,7 @@
 //! text editing and the surrounding chrome (toolbar, style bar, zoom bar).
 
 use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -28,14 +29,17 @@ use crate::text::{utf16_to_utf8, utf8_to_utf16, TextEditSession};
 use crate::tools::{ActiveTool, DragState, PointTarget};
 use crate::workspace::{self, Workspace};
 use gpui_component::button::{Button, ButtonVariants};
+use gpui_component::h_flex;
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::kbd::Kbd;
+use gpui_component::list::ListItem;
 use gpui_component::menu::AppMenuBar;
 use gpui_component::notification::Notification;
 use gpui_component::popover::Popover;
 use gpui_component::progress::Progress;
 use gpui_component::separator::Separator;
 use gpui_component::toolbar::Toolbar;
+use gpui_component::tree::{Tree, TreeEntry, TreeEvent, TreeItem, TreeState};
 use gpui_component::v_flex;
 use gpui_component::ActiveTheme;
 use gpui_component::Selectable;
@@ -443,6 +447,12 @@ pub struct BoardView {
     /// Workspace-relative path of the explorer row under the pointer; the
     /// ＋/✎ action buttons show only on the hovered row.
     explorer_hover: Option<String>,
+    /// The explorer's rows, as the kit tree that draws them. Rebuilt from the
+    /// scan, the conversations and `explorer_expanded` whenever any of those
+    /// change; `explorer_tree_sig` is the hash of what it was last built
+    /// from.
+    explorer_tree: Entity<TreeState>,
+    explorer_tree_sig: u64,
     /// The toolbar's 「更多」 popover is showing. It exists only while the bar
     /// has buttons that do not fit (see `render_toolbar`).
     toolbar_more_open: bool,
@@ -515,6 +525,22 @@ impl BoardView {
             }
         })
         .detach();
+        // The tree toggles its rows itself when driven from the keyboard;
+        // its expansion events keep the board's own set in step, since the
+        // rename, the session level and the next rebuild all read that set.
+        let explorer_tree = cx.new(|cx| TreeState::new(cx));
+        cx.subscribe(&explorer_tree, |this, _, event: &TreeEvent, cx| {
+            match event {
+                TreeEvent::Expanded(id) => {
+                    this.explorer_expanded.insert(id.to_string());
+                }
+                TreeEvent::Collapsed(id) => {
+                    this.explorer_expanded.remove(id.as_ref());
+                }
+            }
+            cx.notify();
+        })
+        .detach();
         let mut view = Self {
             scene: Scene::new(),
             camera: Camera::default(),
@@ -578,6 +604,8 @@ impl BoardView {
             renaming: None,
             explorer_rename_input,
             explorer_hover: None,
+            explorer_tree,
+            explorer_tree_sig: 0,
             toolbar_more_open: false,
             viewport_seen: None,
             explorer_sessions: HashMap::new(),
@@ -3456,7 +3484,7 @@ impl BoardView {
     /// Sessions displayed under a board row: the stored ones plus, for the
     /// active board, the panel's current session even before its first
     /// message has persisted it to disk (sessions are lazy-created).
-    fn explorer_board_sessions(&self, rel: &str, cx: &Context<Self>) -> Vec<SessionMeta> {
+    fn explorer_board_sessions(&self, rel: &str, cx: &App) -> Vec<SessionMeta> {
         let mut list = self.explorer_sessions.get(rel).cloned().unwrap_or_default();
         if self.active_board_key().as_deref() == Some(rel) {
             if let Some(panel) = &self.ai_panel {
@@ -3593,19 +3621,33 @@ impl BoardView {
 
     /// The left explorer panel: header (title + create buttons), the
     /// workspace tree, and a footer naming the workspace root.
-    fn render_explorer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_explorer(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = crate::theme::chrome(cx);
-        let active_key = self.active_board_key();
-        let mut tree = div()
-            .id("explorer-tree")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .px_1()
-            .py_1();
-        for node in &self.explorer_nodes {
-            tree = tree.children(self.render_explorer_node(node, 0, &active_key, cx));
+        // The tree's rows are rebuilt whenever what they show has changed
+        // since the last build: a rescan, a conversation added, a level
+        // toggled, another board opened.
+        let (items, sig) = self.explorer_tree_items(cx);
+        if sig != self.explorer_tree_sig {
+            self.explorer_tree_sig = sig;
+            let active = self.active_board_key().map(SharedString::from);
+            self.explorer_tree.update(cx, |state, cx| {
+                state.set_items(items, cx);
+                // The active board is the tree's selected row. Behind a
+                // collapsed folder it stays hidden — selecting it there would
+                // expand the folder the pointer just closed.
+                if let Some(ix) = active.as_ref().and_then(|id| state.index_of(id)) {
+                    state.set_selected_index(Some(ix), cx);
+                }
+            });
         }
+        let view = cx.entity();
+        // The tree marks the selected row itself (`ListItem::selected`); the
+        // row builder only supplies the content.
+        let rows = Tree::new(
+            &self.explorer_tree,
+            move |_, entry, _selected, window, cx| Self::explorer_row(&view, entry, window, cx),
+        )
+        .p_1();
 
         // Header: 新建白板 / 新建文件夹 in the workspace root. Its content
         // starts below whatever owns the top-left corner on this platform —
@@ -3632,23 +3674,25 @@ impl BoardView {
                     .child("无界白板"),
             )
             .child(
-                div()
-                    .flex()
-                    .flex_row()
+                h_flex()
                     .gap_1()
                     .child(
-                        explorer_mini_button("explorer-new-board", "＋白板", cx).on_click(
-                            cx.listener(|this, _, window, cx| {
+                        Button::new("explorer-new-board")
+                            .small()
+                            .ghost()
+                            .label("＋白板")
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 this.create_board_in(None, window, cx);
-                            }),
-                        ),
+                            })),
                     )
                     .child(
-                        explorer_mini_button("explorer-new-folder", "＋文件夹", cx).on_click(
-                            cx.listener(|this, _, _, cx| {
+                        Button::new("explorer-new-folder")
+                            .small()
+                            .ghost()
+                            .label("＋文件夹")
+                            .on_click(cx.listener(|this, _, _, cx| {
                                 this.create_folder_in(None, cx);
-                            }),
-                        ),
+                            })),
                     ),
             );
 
@@ -3681,25 +3725,35 @@ impl BoardView {
             .flex()
             .flex_col()
             .child(header)
-            .child(tree)
+            .child(div().flex_1().min_h_0().child(rows))
             .child(footer)
     }
 
-    /// One explorer row (folder or board) plus, for expanded folders, their
-    /// descendants — depth-tracked for indentation. Each row carries a ✎
-    /// button that swaps the label for an inline rename input (Enter or blur
-    /// commits).
-    fn render_explorer_node(
+    /// The explorer's rows as tree items — a folder or board by its
+    /// workspace-relative path, a conversation as
+    /// `explorer-session::<board path>::<session id>` — with a hash of
+    /// everything they were built from: the scan, the conversations, the
+    /// expanded levels, the active board.
+    fn explorer_tree_items(&self, cx: &App) -> (Vec<TreeItem>, u64) {
+        let mut hasher = DefaultHasher::new();
+        let roots = self
+            .explorer_nodes
+            .iter()
+            .map(|node| self.explorer_tree_item(node, &mut hasher, cx))
+            .collect();
+        let mut expanded: Vec<&str> = self.explorer_expanded.iter().map(String::as_str).collect();
+        expanded.sort_unstable();
+        expanded.hash(&mut hasher);
+        self.active_board_key().hash(&mut hasher);
+        (roots, hasher.finish())
+    }
+
+    fn explorer_tree_item(
         &self,
         node: &workspace::Node,
-        depth: usize,
-        active_key: &Option<String>,
-        cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
-        let theme = crate::theme::chrome(cx);
-        let mut out = Vec::new();
-        let indent = px(6.0 + 14.0 * depth as f32);
-        let renaming_rel = self.renaming.as_ref().map(|r| r.rel.clone());
+        hasher: &mut DefaultHasher,
+        cx: &App,
+    ) -> TreeItem {
         match node {
             workspace::Node::Folder {
                 name,
@@ -3707,324 +3761,296 @@ impl BoardView {
                 children,
             } => {
                 let expanded = self.explorer_expanded.contains(rel);
-                let rel_toggle = rel.clone();
-                let rel_add = rel.clone();
-                let rel_hover = rel.clone();
-                // The "＋" adds a board inside this folder; it must not also
-                // toggle the folder, so its mouse-down stops propagation.
-                let add_btn = div()
-                    .id(SharedString::from(format!("explorer-add::{rel}")))
-                    .w_5()
-                    .h_5()
-                    .rounded_sm()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_color(theme.muted_foreground)
-                    .hover(|s| s.bg(theme.border).text_color(theme.foreground))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.create_board_in(Some(rel_add.clone()), window, cx);
-                    }))
-                    .child(Icon::new(IconName::Plus));
-                let rel_ren = rel.clone();
-                let rename_btn = div()
-                    .id(SharedString::from(format!("explorer-rename::{rel}")))
-                    .w_5()
-                    .h_5()
-                    .rounded_sm()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_color(theme.muted_foreground)
-                    .hover(|s| s.bg(theme.border).text_color(theme.foreground))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        let current = Path::new(&rel_ren)
-                            .file_name()
-                            .map(|n| n.to_string_lossy().to_string())
-                            .unwrap_or_default();
-                        this.start_renaming(rel_ren.clone(), true, current, window, cx);
-                    }))
-                    .child(Icon::new(gpui_kit_assets::IconName::Pencil));
-                let renaming_this = renaming_rel.as_deref() == Some(rel.as_str());
-                let hovered_this =
-                    self.explorer_hover.as_deref() == Some(rel.as_str()) && !renaming_this;
-                let mut row = div()
-                    .id(SharedString::from(rel.clone()))
-                    .h_7()
-                    .pl(indent)
-                    .pr_1()
-                    .rounded_md()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_1()
-                    .text_sm()
-                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                        let next = if *hovered {
-                            Some(rel_hover.clone())
-                        } else if this.explorer_hover.as_deref() == Some(rel_hover.as_str()) {
-                            None
-                        } else {
-                            return;
-                        };
-                        this.explorer_hover = next;
-                        cx.notify();
-                    }));
-                if renaming_this {
-                    // Edit mode: the label becomes the inline input; the
-                    // row's own click/hover are suspended until commit.
-                    row = row
-                        .bg(theme.popover)
-                        .child(folder_icon(expanded, theme.muted_foreground))
-                        .child(
-                            div().flex_1().min_w_0().h_6().child(
-                                Input::new(&self.explorer_rename_input)
-                                    .appearance(false)
-                                    .small(),
-                            ),
-                        );
-                } else {
-                    row = row
-                        .cursor_pointer()
-                        .text_color(theme.foreground)
-                        .hover(|s| s.bg(theme.muted))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let removed = this.explorer_expanded.remove(&rel_toggle);
-                            if !removed {
-                                this.explorer_expanded.insert(rel_toggle.clone());
-                            }
-                            cx.notify();
-                        }))
-                        // The folder is its own toggle — closed while its
-                        // contents are folded away, open while they show — so
-                        // the row needs no chevron in front of it.
-                        .child(folder_icon(expanded, theme.muted_foreground))
-                        .child(div().flex_1().truncate().child(name.clone()));
-                    // Row actions show only while the pointer is on the row,
-                    // keeping the resting tree quiet.
-                    if hovered_this {
-                        row = row.child(add_btn).child(rename_btn);
-                    }
+                (rel, name, expanded).hash(hasher);
+                // `folder` also marks an empty one, which has no children to
+                // say so by itself.
+                children.iter().fold(
+                    TreeItem::new(rel.clone(), name.clone())
+                        .expanded(expanded)
+                        .folder(true),
+                    |item, child| item.child(self.explorer_tree_item(child, hasher, cx)),
+                )
+            }
+            workspace::Node::Board { name, rel } => {
+                let sessions = self.explorer_board_sessions(rel, cx);
+                let expanded = !sessions.is_empty() && self.explorer_expanded.contains(rel);
+                (rel, name, expanded).hash(hasher);
+                let mut item = TreeItem::new(rel.clone(), name.clone()).expanded(expanded);
+                for session in &sessions {
+                    (session.id.as_str(), session.preview.as_str(), session.count).hash(hasher);
+                    item = item.child(TreeItem::new(
+                        explorer_session_id(rel, &session.id),
+                        session.preview.clone(),
+                    ));
                 }
-                out.push(row.into_any_element());
-                if expanded {
-                    for child in children {
-                        out.extend(self.render_explorer_node(child, depth + 1, active_key, cx));
+                item
+            }
+        }
+    }
+
+    /// The scanned node at a workspace-relative path, if any.
+    fn explorer_node(&self, rel: &str) -> Option<&workspace::Node> {
+        fn find<'a>(nodes: &'a [workspace::Node], rel: &str) -> Option<&'a workspace::Node> {
+            for node in nodes {
+                match node {
+                    workspace::Node::Folder {
+                        rel: here,
+                        children,
+                        ..
+                    } => {
+                        if here == rel {
+                            return Some(node);
+                        }
+                        if let Some(found) = find(children, rel) {
+                            return Some(found);
+                        }
+                    }
+                    workspace::Node::Board { rel: here, .. } => {
+                        if here == rel {
+                            return Some(node);
+                        }
                     }
                 }
             }
-            workspace::Node::Board { name, rel } => {
-                let is_active = active_key.as_deref() == Some(rel.as_str());
-                let rel_open = rel.clone();
-                let rel_ren = rel.clone();
-                let rel_hover = rel.clone();
-                let renaming_this = renaming_rel.as_deref() == Some(rel.as_str());
-                let hovered_this =
-                    self.explorer_hover.as_deref() == Some(rel.as_str()) && !renaming_this;
-                let sessions = self.explorer_board_sessions(rel, cx);
-                let has_sessions = !sessions.is_empty();
-                let sessions_expanded = has_sessions && self.explorer_expanded.contains(rel);
-                // ＋ starts a fresh conversation for this board; ✎ renames it.
-                let rel_new_session = rel.clone();
-                let new_session_btn = div()
-                    .id(SharedString::from(format!("explorer-new-session::{rel}")))
-                    .w_5()
-                    .h_5()
-                    .rounded_sm()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_color(theme.muted_foreground)
-                    .hover(|s| s.bg(theme.border).text_color(theme.foreground))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.new_session_for(rel_new_session.clone(), window, cx);
-                    }))
-                    .child(Icon::new(IconName::Plus));
-                let rename_btn = div()
-                    .id(SharedString::from(format!("explorer-rename::{rel}")))
-                    .w_5()
-                    .h_5()
-                    .rounded_sm()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_color(theme.muted_foreground)
-                    .hover(|s| s.bg(theme.border).text_color(theme.foreground))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        // Boards show/rename the stem only — the extension is
-                        // an implementation detail (appended on commit).
-                        let current = Path::new(&rel_ren)
-                            .file_stem()
-                            .map(|n| n.to_string_lossy().to_string())
-                            .unwrap_or_default();
-                        this.start_renaming(rel_ren.clone(), false, current, window, cx);
-                    }))
-                    .child(Icon::new(gpui_kit_assets::IconName::Pencil));
-                let current_session = self
+            None
+        }
+        find(&self.explorer_nodes, rel)
+    }
+
+    /// A click on a folder or board row. Folders are their own toggle. A
+    /// board with conversations toggles its session level on a single click
+    /// and opens on a double-click (a session row opens board + session in
+    /// one hit); a board with no conversations opens on a single click —
+    /// there's nothing to toggle.
+    fn explorer_row_clicked(
+        &mut self,
+        rel: String,
+        is_folder: bool,
+        has_sessions: bool,
+        event: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let double_click = match event {
+            ClickEvent::Mouse(click) => click.up.click_count > 1,
+            ClickEvent::Keyboard(_) => false,
+            // Touch taps don't carry a click count; treat as single (toggle),
+            // never the double-click open.
+            ClickEvent::Touch(_) => false,
+        };
+        let toggles = is_folder || (has_sessions && !double_click);
+        let opens_board = !is_folder && (!has_sessions || double_click);
+        if toggles && !self.explorer_expanded.remove(&rel) {
+            self.explorer_expanded.insert(rel.clone());
+        }
+        if opens_board {
+            let path = self.workspace.root().join(&rel);
+            self.open_board(path, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Note which explorer row the pointer is on. Its ＋ and ✎ show only
+    /// then, keeping the resting tree quiet.
+    fn set_explorer_hover(&mut self, hovered: bool, rel: &str, cx: &mut Context<Self>) {
+        let next = if hovered {
+            Some(rel.to_string())
+        } else if self.explorer_hover.as_deref() == Some(rel) {
+            None
+        } else {
+            return;
+        };
+        self.explorer_hover = next;
+        cx.notify();
+    }
+
+    /// One explorer row for the kit tree. Rows handle their own clicks and
+    /// keep them from the tree, which would take a click as selecting the
+    /// row: the tree's selection is the active board and nothing else.
+    fn explorer_row(
+        view: &Entity<Self>,
+        entry: &TreeEntry,
+        _window: &mut Window,
+        cx: &mut App,
+    ) -> ListItem {
+        let this = view.read(cx);
+        let theme = crate::theme::chrome(cx);
+        let id = entry.item().id.clone();
+        let label = entry.item().label.clone();
+        let depth = entry.depth() as f32;
+
+        // A conversation: one level under its board, starting under the
+        // board's name. The bot icon itself marks the level.
+        if let Some(rest) = id.strip_prefix("explorer-session::") {
+            let (rel, sid) = rest.rsplit_once("::").unwrap_or((rest, ""));
+            let (rel, sid) = (rel.to_string(), sid.to_string());
+            let session = this
+                .explorer_board_sessions(&rel, cx)
+                .into_iter()
+                .find(|s| s.id == sid);
+            let is_current = this.active_board_key().as_deref() == Some(rel.as_str())
+                && this
                     .ai_panel
                     .as_ref()
-                    .map(|p| p.read(cx).active_session_id().to_string());
-                let mut row = div()
-                    .id(SharedString::from(rel.clone()))
-                    .h_7()
-                    .pl(indent)
-                    .pr_1()
-                    .rounded_md()
-                    .flex()
-                    .flex_row()
+                    .is_some_and(|p| p.read(cx).active_session_id() == sid.as_str());
+            let ink = if is_current {
+                theme.primary
+            } else {
+                theme.muted_foreground
+            };
+            return ListItem::new(id)
+                .h_6()
+                .py_0()
+                .px_0()
+                .pl(px(6.0 + 14.0 * depth + 14.0))
+                .pr_1()
+                .rounded_md()
+                .text_xs()
+                .text_color(ink)
+                .on_click({
+                    let view = view.clone();
+                    let (rel, sid) = (rel.clone(), sid.clone());
+                    move |_, window, cx| {
+                        cx.stop_propagation();
+                        view.update(cx, |this, cx| {
+                            this.open_session(rel.clone(), sid.clone(), window, cx)
+                        });
+                    }
+                })
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_1()
+                        .child(Icon::new(IconName::Bot).text_color(ink))
+                        .child(div().flex_1().min_w_0().truncate().child(label))
+                        // The count sits apart in a lighter shade so the
+                        // preview text stays the anchor.
+                        .when_some(session, |row, session| {
+                            row.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_color(theme.muted_foreground)
+                                    .child(format!("{}条", session.count)),
+                            )
+                        }),
+                );
+        }
+
+        let Some(node) = this.explorer_node(&id) else {
+            return ListItem::new(id);
+        };
+        let is_folder = matches!(node, workspace::Node::Folder { .. });
+        let name = match node {
+            workspace::Node::Folder { name, .. } | workspace::Node::Board { name, .. } => name,
+        };
+        let sessions = if is_folder {
+            Vec::new()
+        } else {
+            this.explorer_board_sessions(&id, cx)
+        };
+        let has_sessions = !sessions.is_empty();
+        let expanded = this.explorer_expanded.contains(id.as_ref());
+        let renaming = this.renaming.as_ref().is_some_and(|r| r.rel == id.as_ref());
+        let hovered = !renaming && this.explorer_hover.as_deref() == Some(id.as_ref());
+        let is_active = !is_folder && this.active_board_key().as_deref() == Some(id.as_ref());
+        let icon_color = if is_active {
+            theme.primary
+        } else {
+            theme.muted_foreground
+        };
+        let rel = id.to_string();
+        // The icon is the row's state, with no chevron in front of it: a
+        // closed or open folder; a blank page until its conversations show,
+        // then a page with its lines showing.
+        let icon = if is_folder {
+            folder_icon(expanded, icon_color)
+        } else {
+            board_icon(expanded, icon_color)
+        };
+        let row = ListItem::new(id)
+            .h_7()
+            .py_0()
+            .px_0()
+            .pl(px(6.0 + 14.0 * depth))
+            .pr_1()
+            .rounded_md()
+            .text_sm();
+
+        // Edit mode: the label becomes the inline input, and the row takes
+        // no clicks until commit.
+        if renaming {
+            return row
+                .bg(theme.popover)
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .child(
+                    h_flex().w_full().items_center().gap_1().child(icon).child(
+                        div().flex_1().min_w_0().h_6().child(
+                            Input::new(&this.explorer_rename_input)
+                                .appearance(false)
+                                .small(),
+                        ),
+                    ),
+                );
+        }
+
+        let row = row
+            .text_color(if is_active {
+                theme.primary
+            } else {
+                theme.foreground
+            })
+            .on_hover({
+                let view = view.clone();
+                let rel = rel.clone();
+                move |hovered: &bool, _, cx| {
+                    view.update(cx, |this, cx| this.set_explorer_hover(*hovered, &rel, cx))
+                }
+            })
+            .on_click({
+                let view = view.clone();
+                let rel = rel.clone();
+                move |event, window, cx| {
+                    cx.stop_propagation();
+                    view.update(cx, |this, cx| {
+                        this.explorer_row_clicked(
+                            rel.clone(),
+                            is_folder,
+                            has_sessions,
+                            event,
+                            window,
+                            cx,
+                        )
+                    });
+                }
+            })
+            .child(
+                h_flex()
+                    .w_full()
                     .items_center()
                     .gap_1()
-                    .text_sm()
-                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                        let next = if *hovered {
-                            Some(rel_hover.clone())
-                        } else if this.explorer_hover.as_deref() == Some(rel_hover.as_str()) {
-                            None
-                        } else {
-                            return;
-                        };
-                        this.explorer_hover = next;
-                        cx.notify();
-                    }));
-                if renaming_this {
-                    row = row
-                        .bg(theme.popover)
-                        .child(board_icon(
-                            sessions_expanded,
-                            if is_active {
-                                theme.primary
-                            } else {
-                                theme.muted_foreground
-                            },
-                        ))
-                        .child(
-                            div().flex_1().min_w_0().h_6().child(
-                                Input::new(&self.explorer_rename_input)
-                                    .appearance(false)
-                                    .small(),
-                            ),
-                        );
-                } else {
-                    row = row.cursor_pointer();
-                    if is_active {
-                        row = row.bg(theme.accent).text_color(theme.primary);
-                    } else {
-                        row = row
-                            .text_color(theme.foreground)
-                            .hover(|s| s.bg(theme.muted));
-                    }
-                    row = row.on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                        // Like folders, a single click toggles the level;
-                        // double-click opens the board (a session row also
-                        // opens board + session in one hit). Boards with
-                        // no sessions open on a single click — there's
-                        // nothing to toggle.
-                        let double_click = match event {
-                            ClickEvent::Mouse(click) => click.up.click_count > 1,
-                            ClickEvent::Keyboard(_) => false,
-                            // Touch taps don't carry a click count; treat as
-                            // single (toggle), never the double-click open.
-                            ClickEvent::Touch(_) => false,
-                        };
-                        if has_sessions && !double_click {
-                            if !this.explorer_expanded.remove(&rel_open) {
-                                this.explorer_expanded.insert(rel_open.clone());
-                            }
-                            cx.notify();
-                        } else {
-                            let path = this.workspace.root().join(&rel_open);
-                            this.open_board(path, window, cx);
-                        }
-                    }));
-                    // The icon is the row's state, with no chevron in front
-                    // of it: a blank page until its conversations show, then
-                    // a page with its lines showing. The count stays on a
-                    // folded board, which would otherwise look — and on a
-                    // single click, behave — like a board with nothing to
-                    // show.
-                    row = row
-                        .child(board_icon(
-                            sessions_expanded,
-                            if is_active {
-                                theme.primary
-                            } else {
-                                theme.muted_foreground
-                            },
-                        ))
-                        .child(div().flex_1().truncate().child(name.clone()));
-                    if has_sessions {
-                        row = row.child(
+                    .child(icon)
+                    .child(div().flex_1().min_w_0().truncate().child(name.clone()))
+                    // The count stays on a folded board, which would
+                    // otherwise look — and on a single click, behave — like a
+                    // board with nothing to show.
+                    .when(has_sessions, |row| {
+                        row.child(
                             div()
                                 .flex_shrink_0()
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
                                 .child(format!("{}个对话", sessions.len())),
-                        );
-                    }
-                    // Row actions show only while the pointer is on the row,
-                    // keeping the resting tree quiet.
-                    if hovered_this {
-                        row = row.child(new_session_btn).child(rename_btn);
-                    }
-                }
-                out.push(row.into_any_element());
-                // The session level under the board.
-                if sessions_expanded {
-                    for session in &sessions {
-                        let sid = session.id.clone();
-                        let preview = session.preview.clone();
-                        let rel_session = rel.clone();
-                        let is_current =
-                            is_active && current_session.as_deref() == Some(sid.as_str());
-                        out.push(
-                            div()
-                                .id(SharedString::from(format!(
-                                    "explorer-session::{rel}::{sid}"
-                                )))
-                                .h_6()
-                                // Starts under the board's name — one icon and
-                                // the row gap past where the board's row
-                                // starts. The bot icon itself marks the level.
-                                .pl(indent + px(20.0))
-                                .pr_1()
-                                .rounded_md()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap_1()
-                                .text_xs()
-                                .cursor_pointer()
-                                .when(is_current, |d| d.text_color(theme.primary))
-                                .when(!is_current, |d| d.text_color(theme.muted_foreground))
-                                .hover(|s| s.bg(theme.muted))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.open_session(rel_session.clone(), sid.clone(), window, cx);
-                                }))
-                                .child(Icon::new(IconName::Bot).text_color(if is_current {
-                                    theme.primary
-                                } else {
-                                    theme.muted_foreground
-                                }))
-                                .child(div().flex_1().truncate().child(preview))
-                                // Count sits apart in a lighter shade so
-                                // the preview text stays the anchor.
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .text_color(theme.muted_foreground)
-                                        .child(format!("{}条", session.count)),
-                                )
-                                .into_any_element(),
-                        );
-                    }
-                }
-            }
+                        )
+                    }),
+            );
+
+        // Row actions show only while the pointer is on the row.
+        if !hovered {
+            return row;
         }
-        out
+        let (view, rel) = (view.clone(), rel.clone());
+        row.suffix(move |_, _| explorer_row_actions(&view, &rel, is_folder))
     }
 
     // ------------------------------------------------------------------
@@ -7780,21 +7806,74 @@ fn board_icon(conversations_showing: bool, color: Hsla) -> Icon {
     .text_color(color)
 }
 
-/// Small text button for the explorer header (＋白板 / ＋文件夹).
-fn explorer_mini_button(id: &'static str, label: &'static str, cx: &App) -> Stateful<Div> {
-    let theme = crate::theme::chrome(cx);
-    div()
-        .id(id)
-        .h_6()
-        .px_2()
-        .rounded_md()
-        .flex()
-        .items_center()
-        .text_xs()
-        .text_color(theme.muted_foreground)
-        .cursor_pointer()
-        .hover(|s| s.bg(theme.muted).text_color(theme.foreground))
-        .child(label)
+/// The explorer row id of a stored conversation: its board's
+/// workspace-relative path and the session id.
+fn explorer_session_id(rel: &str, sid: &str) -> String {
+    format!("explorer-session::{rel}::{sid}")
+}
+
+/// A folder or board row's hover-revealed actions: ＋ adds a board inside
+/// the folder or starts a conversation for the board; ✎ renames it.
+fn explorer_row_actions(view: &Entity<BoardView>, rel: &str, is_folder: bool) -> impl IntoElement {
+    let add = {
+        let (view, rel) = (view.clone(), rel.to_string());
+        let id = if is_folder {
+            "explorer-add"
+        } else {
+            "explorer-new-session"
+        };
+        let on_click: fn(&mut BoardView, String, &mut Window, &mut Context<BoardView>) =
+            if is_folder {
+                |this, rel, window, cx| this.create_board_in(Some(rel), window, cx)
+            } else {
+                |this, rel, window, cx| this.new_session_for(rel, window, cx)
+            };
+        explorer_action_button(
+            SharedString::from(format!("{id}::{rel}")),
+            Icon::new(IconName::Plus),
+            view,
+            move |this, window, cx| on_click(this, rel.clone(), window, cx),
+        )
+    };
+    let rename = {
+        let (view, rel) = (view.clone(), rel.to_string());
+        explorer_action_button(
+            SharedString::from(format!("explorer-rename::{rel}")),
+            Icon::new(gpui_kit_assets::IconName::Pencil),
+            view,
+            move |this, window, cx| {
+                // Boards show and rename the stem only — the extension is
+                // an implementation detail (appended on commit).
+                let name = Path::new(&rel);
+                let current = match if is_folder {
+                    name.file_name()
+                } else {
+                    name.file_stem()
+                } {
+                    Some(n) => n.to_string_lossy().to_string(),
+                    None => String::new(),
+                };
+                this.start_renaming(rel.clone(), is_folder, current, window, cx);
+            },
+        )
+    };
+    h_flex().items_center().gap_0p5().child(add).child(rename)
+}
+
+/// An explorer row's hover-revealed action (＋ / ✎). Its press must not
+/// reach the row, which would take it as a click and toggle the level.
+fn explorer_action_button(
+    id: SharedString,
+    icon: Icon,
+    view: Entity<BoardView>,
+    on_click: impl Fn(&mut BoardView, &mut Window, &mut Context<BoardView>) + 'static,
+) -> Button {
+    Button::new(id)
+        .xsmall()
+        .ghost()
+        .icon(icon)
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |_, window, cx| view.update(cx, |this, cx| on_click(this, window, cx)))
 }
 
 /// One row of the right-click context menu: an optional leading icon, a

@@ -7,6 +7,7 @@
 # command and gets one line of JSON back on stdout; the app exits with code 1
 # if any command failed. Add BOUNDLESS_HOME=<a scratch folder> to keep the run
 # away from your own workspace: the script toggles the explorer and refits.
+# Add BOUNDLESS_DRIVER_HIDDEN=1 to keep the window off the desktop.
 # Lines starting with # are ignored.
 
 # Which windows the driver can see, and the buttons it can find.

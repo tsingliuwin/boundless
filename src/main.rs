@@ -275,6 +275,12 @@ fn main() {
                     appears_transparent: true,
                     ..Default::default()
                 }),
+                // A driver run can keep its window off the desktop, so a script
+                // can be run while someone is using the machine: the driver
+                // sends its events in-process and reads frames back without
+                // the window ever showing.
+                #[cfg(feature = "driver")]
+                show: std::env::var_os("BOUNDLESS_DRIVER_HIDDEN").is_none(),
                 ..Default::default()
             };
             // boundless is a single-window app, but macOS leaves the process

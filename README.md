@@ -66,7 +66,7 @@ cargo build --release  # 发布构建
 
 - GPUI 走 crates.io 上的 `gpui` 快照（`=0.3.0`，gpui-kit 1.0 起恢复了这个名字，此前叫 `gpui-pre`）加 `gpui-component` 1.0 组件库，两者必须配套升级；早先内嵌的 `vendor/gpui` 触摸板捏合补丁已随 crate 改名退役（见 [Cargo.toml](Cargo.toml) 末尾注释），若 macOS 捏合缩放回归需重新移植
 - Windows 安装器：NSIS 脚本 `installer/installer.nsi`
-- 界面驱动（调试用）：`GPUI_KIT_DRIVER=stdin cargo run --features driver < scripts/driver/smoke.txt` 用脚本操作真实窗口并查询界面元素，用法见 [docs/test-plan.md](docs/test-plan.md) 的 4.4b
+- 界面驱动（调试用）：`GPUI_KIT_DRIVER=stdin cargo run --features driver < scripts/driver/smoke.txt` 用脚本操作真实窗口并查询界面元素；加 `BOUNDLESS_DRIVER_HIDDEN=1` 则窗口隐藏打开，不占桌面也不抢焦点。用法见 [docs/test-plan.md](docs/test-plan.md) 的 4.4b
 - macOS 打包：`scripts/package-macos.sh`
 - 评测 harness：`cargo run --example slides_eval`（另有 `blackboard_eval` / `mindmap_eval`）
 

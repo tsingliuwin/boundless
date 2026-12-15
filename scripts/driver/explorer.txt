@@ -1,0 +1,59 @@
+# The workspace tree (the kit's Tree) through the UI driver.
+#
+#   cargo run --features driver < scripts/driver/explorer.txt
+#
+# Same setup as smoke.txt (GPUI_KIT_DRIVER=stdin; BOUNDLESS_DRIVER_HIDDEN=1
+# keeps the window off the desktop). Point BOUNDLESS_HOME at an EMPTY scratch
+# folder: the script creates a folder and boards in that workspace.
+# Lines starting with # are ignored.
+#
+# The tree only offers what it shows, so each `click` on a row below fails —
+# and fails the run — unless the step before it did what it should.
+
+windows
+resize 1440 900
+wait 500
+click id:"白板"
+wait 500
+
+# A folder, then a board in the workspace root (created and opened).
+click id:"explorer-new-folder"
+wait 400
+click id:"explorer-new-board"
+wait 800
+
+# The row under the pointer shows its ＋ and ✎; ＋ adds a board inside the
+# folder.
+move id:"新建文件夹"
+wait 400
+click id:"explorer-add::新建文件夹"
+wait 800
+
+# A click expands the folder, which brings its board's row into the tree.
+click id:"新建文件夹"
+wait 400
+click id:"新建文件夹/未命名.boundless"
+wait 400
+
+# The board is active, so its current conversation shows as a row.
+find label:"新对话"
+click label:"新对话"
+wait 500
+
+# ✎ swaps the folder's name for an input; Enter commits, and the renamed
+# folder is still a row.
+move id:"新建文件夹"
+wait 400
+click id:"explorer-rename::新建文件夹"
+wait 400
+key ctrl-a
+type 资料
+key enter
+wait 700
+click id:"资料"
+wait 400
+
+# The `find` replies above and below carry each row's selected / expanded
+# state, for whoever reads the log.
+find role:treeitem
+quit
