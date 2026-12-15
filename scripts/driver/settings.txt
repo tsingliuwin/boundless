@@ -1,0 +1,49 @@
+# The settings page (the kit's settings rows, segmented group, read-only
+# input and buttons) through the UI driver.
+#
+#   cargo run --features driver < scripts/driver/settings.txt
+#
+# Same setup as smoke.txt (GPUI_KIT_DRIVER=stdin; BOUNDLESS_DRIVER_HIDDEN=1
+# keeps the window off the desktop), and BOUNDLESS_HOME pointing at a scratch
+# folder holding the config.json chat.txt describes: on its first run the app
+# copies its provider settings — key included — into an empty home, and the
+# AI 模型 page would then show and save the real key.
+# Lines starting with # are ignored.
+#
+# The sidebar's entries are not registered with the driver, so the script
+# clicks them where a 1440×900 window has them: the second is AI 模型, the
+# third 工作区.
+
+windows
+resize 1440 900
+wait 800
+click id:"win-settings"
+wait 700
+
+# 外观 opens first. The reply to the find after each pick has that mode
+# checked; the theme switches with it, and 浅色 puts it back.
+find label:"跟随系统"
+click label:"深色"
+wait 500
+find label:"深色"
+click label:"浅色"
+wait 500
+find label:"浅色"
+
+# AI 模型 saves what its three rows hold, and says so next to the button.
+click 150 183
+wait 500
+find id:"settings-save"
+click id:"settings-save"
+wait 500
+find id:"settings-save"
+
+# 工作区 shows the root in an input, over its two buttons.
+click 150 219
+wait 500
+find id:"workspace-pick"
+find id:"workspace-default"
+
+click label:"关闭设置"
+wait 400
+quit
