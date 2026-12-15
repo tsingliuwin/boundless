@@ -16,6 +16,9 @@ use boundless::board::{
     ZoomIn, ZoomOut, ZoomReset,
 };
 use gpui::*;
+// With the UI driver the window goes through gpui-kit's `open_window`, which
+// wraps the view in this same Root itself.
+#[cfg(not(feature = "driver"))]
 use gpui_component::Root;
 
 /// Append a diagnostic line to ~/.boundless/panic.log (best effort).
@@ -29,6 +32,22 @@ pub fn append_exit_diag(line: &str) {
     {
         let _ = f.write_all(line.as_bytes());
     }
+}
+
+/// Waits for the main window to open and records a failure in the exit
+/// diagnostics. Returns the waiting task: dropping it before the window is
+/// up cancels the window.
+fn open_main_window<F, T>(open: F, cx: &mut App) -> Task<()>
+where
+    F: std::future::Future<Output = Result<T>> + 'static,
+{
+    cx.spawn(async move |_| {
+        if let Err(e) = open.await {
+            append_exit_diag(&format!(
+                "[exit-diag] failed to open the main window: {e:#}\n"
+            ));
+        }
+    })
 }
 
 /// Install a process-wide panic hook that appends the panic message,
@@ -236,56 +255,64 @@ fn main() {
             boundless::updater::cleanup_old();
 
             let bounds = Bounds::centered(None, size(px(1440.0), px(900.0)), cx);
-            // gpui-pre 0.3.16 opens the window on a later turn of the event
-            // loop and hands back a task: dropping one that has not finished
-            // cancels the window, so the task outlives this closure.
-            let open = cx.open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    titlebar: Some(TitlebarOptions {
-                        title: Some("Boundless".into()),
-                        // Transparent titlebar + full-size content view: the canvas
-                        // extends to the top of the window and the traffic lights
-                        // float over it, so there's no separate title strip cutting
-                        // the toolbar off from the top edge.
-                        appears_transparent: true,
-                        ..Default::default()
-                    }),
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Boundless".into()),
+                    // Transparent titlebar + full-size content view: the canvas
+                    // extends to the top of the window and the traffic lights
+                    // float over it, so there's no separate title strip cutting
+                    // the toolbar off from the top edge.
+                    appears_transparent: true,
                     ..Default::default()
-                },
-                |window, cx| {
-                    // boundless is a single-window app, but macOS leaves the
-                    // process running in the Dock after the last window closes
-                    // (GPUI doesn't implement
-                    // applicationShouldTerminateAfterLastWindowClosed). Quit when
-                    // the window is about to close so the red traffic light
-                    // actually exits the app.
-                    window.on_window_should_close(cx, |_, cx| {
-                        // Flush an autosave-pending board before quitting so
-                        // the last tick's edits can't be lost.
-                        cx.update_global::<boundless::board::ActiveBoardHandle, _>(|handle, cx| {
-                            handle.0.update(cx, |board, _cx| board.save_if_dirty()).ok();
-                        });
-                        eprintln!("[exit-diag] window should_close requested -> quitting");
-                        boundless::ai::log::log_error("window should_close requested -> quitting");
-                        cx.quit();
-                        true
+                }),
+                ..Default::default()
+            };
+            // boundless is a single-window app, but macOS leaves the process
+            // running in the Dock after the last window closes (GPUI doesn't
+            // implement applicationShouldTerminateAfterLastWindowClosed). Quit
+            // when the window is about to close so the red traffic light
+            // actually exits the process.
+            let on_should_close = |window: &mut Window, cx: &mut App| {
+                window.on_window_should_close(cx, |_, cx| {
+                    // Flush an autosave-pending board before quitting so
+                    // the last tick's edits can't be lost.
+                    cx.update_global::<boundless::board::ActiveBoardHandle, _>(|handle, cx| {
+                        handle.0.update(cx, |board, _cx| board.save_if_dirty()).ok();
                     });
+                    eprintln!("[exit-diag] window should_close requested -> quitting");
+                    boundless::ai::log::log_error("window should_close requested -> quitting");
+                    cx.quit();
+                    true
+                });
+            };
+            // The window opens on a later turn of the event loop and the call
+            // hands back a task: dropping one that has not finished cancels the
+            // window, so the task outlives this closure.
+            #[cfg(not(feature = "driver"))]
+            let open = open_main_window(
+                cx.open_window(options, move |window, cx| {
+                    on_should_close(window, cx);
                     // Wrap the board in a gpui-component Root so the AI panel's
                     // Input/Button components have theme, focus management, and
                     // overlay layers (notifications/dialogs) available.
                     let view: AnyView = cx.new(|cx| BoardView::new(window, cx)).into();
                     cx.new(|cx| Root::new(view, window, cx))
-                },
+                }),
+                cx,
             );
-            cx.spawn(async move |_| {
-                if let Err(e) = open.await {
-                    append_exit_diag(&format!(
-                        "[exit-diag] failed to open the main window: {e:#}\n"
-                    ));
-                }
-            })
-            .detach();
+            // gpui-kit's `open_window` wraps the view in the same component
+            // Root and registers the window with its UI driver, which starts
+            // only when GPUI_KIT_DRIVER asks for it (scripts/driver/smoke.txt).
+            #[cfg(feature = "driver")]
+            let open = open_main_window(
+                gpui_kit::open_window(options, cx, move |window, cx| {
+                    on_should_close(window, cx);
+                    cx.new(|cx| BoardView::new(window, cx))
+                }),
+                cx,
+            );
+            open.detach();
             cx.activate(true);
         });
 }

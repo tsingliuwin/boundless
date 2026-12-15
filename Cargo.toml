@@ -41,6 +41,19 @@ gpui_platform = { version = "=0.3.0", features = [
     "font-kit",
     "runtime_shaders",
 ] }
+# The layer under the component library (text view, input core, element
+# observation). A direct dependency for two things the component wrapper does
+# not expose: `TestSupportExt`, which registers an element so the UI driver
+# can find it, and `TextView::on_selection_change`.
+gpui-base = "1.0.0"
+# The UI driver: a script of clicks, typing and element queries fed to the
+# running app on stdin (scripts/driver/smoke.txt). Opt-in, so neither
+# `cargo run` nor a release build carries it; see the `driver` feature below.
+gpui-kit = { version = "=1.0.0", optional = true, default-features = false, features = [
+    "gpui-pre",
+    "component",
+    "driver",
+] }
 # rig drives the AI agent: an OpenAI-compatible client, multi-turn tool-calling
 # loop, and streaming. The `derive` feature pulls in `rig-derive` (and schemars)
 # so tool argument types can derive their JSON schema.
@@ -103,6 +116,14 @@ tar = "0.4"
 # already exists in Cargo.lock so we don't introduce a new dependency.
 [build-dependencies]
 embed-resource = "=3.0.11"
+
+[features]
+# `cargo run --features driver` opens the main window through gpui-kit so its
+# driver can operate it: set GPUI_KIT_DRIVER=stdin and pipe it a script, one
+# command per line, each answered by a line of JSON. The driver also refuses
+# to start outside debug builds and without that variable, so the feature is
+# inert in any other build.
+driver = ["dep:gpui-kit"]
 
 [lints.rust]
 # objc 0.2's macros emit internal `cfg(feature = "cargo-clippy")` checks that

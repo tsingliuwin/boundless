@@ -203,6 +203,21 @@ L1  单元 (src/**)      纯函数：几何、布局、解析、状态机（现�
 
 运行方式：`python3 scripts/e2e/scenarios.py [e2e-001 …]`（不带参数则跑已实现的全部场景，当前为 001/002/007）；`scenarios.py calibrate` 打印自动定位到的工具栏按钮坐标。失败时截图自动留存 `/tmp/e2e-artifacts/<id>/`（全图+裁剪+diff）。
 
+### 4.4b L4 界面驱动（全平台，`scripts/driver/`）
+
+gpui-kit 1.0 的驱动可以在运行中的调试版应用里模拟点击、输入和滚动，并按 id 或标签查询元素，不移动系统鼠标。入口是 `Cargo.toml` 的可选特性 `driver`：开启后主窗口经 `gpui_kit::open_window` 打开并登记到驱动，正式构建不受影响。
+
+- 运行：`GPUI_KIT_DRIVER=stdin cargo run --features driver < scripts/driver/smoke.txt`。脚本一行一条命令，每条回一行 JSON；任意一条出错，应用以退出码 1 结束。
+- Windows 只支持 `stdin`（`socket:` 方式仅 macOS/Linux 有）。
+- `screenshot <路径.png>` 在 Windows 上可用（2026-12-15 实测，1440×900）：上游文档说 Windows 没有无头渲染器，但带测试支持的 D3D11 渲染器实现了读回。它截的是应用自己的帧，不含桌面上的其他窗口。
+- 元素要先登记才能被 `find` 或 `click id:…` 找到：组件库的控件自动登记，手写元素要加 `.id(..).test_support()`（`gpui_base::TestSupportExt`）。
+- 冒烟脚本会开关目录面板并重新适配画布，建议加 `BOUNDLESS_HOME=<临时目录>`，不碰自己的工作区。
+- 第一次 `cargo run --features driver` 会按带测试支持的配置重编 gpui，约 4 分钟。
+
+| ID | 场景 | 步骤（脚本化） | 断言 | 优先级 | 状态 |
+|---|---|---|---|---|---|
+| U-DRV-1 | 驱动冒烟 | `scripts/driver/smoke.txt`：列窗口 → 找按钮 → 点「白板」→ 找到目录面板 → 点「适配」→ 读缩放比例 → 缩到 800×700 → 点「更多」→ 找到弹出卡片 → 复原并退出 | 每条命令返回 `"ok":true`，退出码 0 | P1 | ✅（2026-12-15，Windows；18 条命令全部通过） |
+
 ### 4.5 L5 AI Agent 评测
 
 | ID | 用例 | 载体 | 断言 | 优先级 | 状态 |

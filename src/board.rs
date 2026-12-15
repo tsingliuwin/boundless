@@ -34,6 +34,9 @@ use gpui_component::notification::Notification;
 use gpui_component::progress::Progress;
 use gpui_component::ActiveTheme;
 use gpui_component::{Icon, IconName, Sizable, WindowExt};
+// Registers a hand-rolled element (one with an id) so the UI driver can find
+// it. The kit's own controls register themselves.
+use gpui_base::TestSupportExt;
 
 /// In-progress inline rename in the explorer: the workspace-relative path of
 /// the board/folder being renamed and its kind.
@@ -3584,7 +3587,7 @@ impl BoardView {
 
     /// The left explorer panel: header (title + create buttons), the
     /// workspace tree, and a footer naming the workspace root.
-    fn render_explorer(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn render_explorer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = crate::theme::chrome(cx);
         let active_key = self.active_board_key();
         let mut tree = div()
@@ -3659,6 +3662,7 @@ impl BoardView {
 
         div()
             .id("explorer")
+            .test_support()
             .absolute()
             .top_0()
             .bottom_0()
@@ -8433,6 +8437,7 @@ impl BoardView {
 
         let mut card = div()
             .id("toolbar-more")
+            .test_support()
             .absolute()
             .top(px(TOOLBAR_TOP + BAR_HEIGHT + 4.0))
             .left(px(card_left))
@@ -9127,6 +9132,7 @@ impl BoardView {
                     .child(
                         div()
                             .id("element-info-id")
+                            .test_support()
                             .text_color(theme.muted_foreground)
                             .cursor_pointer()
                             .hover(|s| s.text_color(theme.primary))
@@ -9479,6 +9485,7 @@ impl BoardView {
                     .child(
                         div()
                             .id("zoom-percent")
+                            .test_support()
                             .w_10()
                             .text_center()
                             .text_sm()

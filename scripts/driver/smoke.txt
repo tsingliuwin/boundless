@@ -1,0 +1,39 @@
+# Smoke test for the UI driver.
+#
+#   cargo run --features driver < scripts/driver/smoke.txt
+#
+# Set GPUI_KIT_DRIVER=stdin in the environment first (on Windows, in
+# PowerShell:  $env:GPUI_KIT_DRIVER = "stdin"). Every line below is one
+# command and gets one line of JSON back on stdout; the app exits with code 1
+# if any command failed. Add BOUNDLESS_HOME=<a scratch folder> to keep the run
+# away from your own workspace: the script toggles the explorer and refits.
+# Lines starting with # are ignored.
+
+# Which windows the driver can see, and the buttons it can find.
+windows
+find role:button
+
+# Toggle the explorer panel, then look for it.
+click id:"白板"
+wait 300
+find id:"explorer"
+
+# Fit the board to the window and read the zoom the bar reports.
+click id:"zoom-fit"
+wait 300
+find id:"zoom-percent"
+
+# Shrink the window: with the explorer open there is no longer room for the
+# whole toolbar, which keeps what fits and hands the rest to 「更多」.
+resize 800 700
+wait 300
+click id:"更多"
+wait 300
+find id:"toolbar-more"
+
+# Put things back and leave.
+resize 1440 900
+wait 300
+click id:"白板"
+wait 300
+quit
