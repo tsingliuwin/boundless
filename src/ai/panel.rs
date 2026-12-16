@@ -156,9 +156,10 @@ pub const DEFAULT_WIDTH: f32 = 360.0;
 /// on a roomy window.
 pub const COMPACT_BAR_WIDTH: f32 = 680.0;
 /// Horizontal room the bottom floats need, measured from the bar's center:
-/// the zoom bar (bottom-right, ≈ 290px incl. inset) is the wider of the two
-/// floats, and a centered bar must clear it on both sides plus a gap.
-const FLOATS_RESERVE: f32 = 600.0;
+/// the zoom bar (bottom-right, ≈ 336px incl. inset since it went over to the
+/// kit's buttons) is the wider of the two floats, and a centered bar must
+/// clear it on both sides plus a gap.
+const FLOATS_RESERVE: f32 = 690.0;
 
 /// Adaptive compact-bar width: full 680px on roomy canvases, shrinking on
 /// narrow ones so the centered bar clears the page/zoom floats instead of
@@ -2985,8 +2986,8 @@ fn push_style(out: &mut String, style: Option<&serde_json::Value>) {
 #[cfg(test)]
 mod tests {
     use super::{
-        only_checked, streaming_status_text, tool_body_text, tool_call_detail, tool_chip_preview,
-        tool_header, tool_op, ToolOp,
+        compact_bar_width, only_checked, streaming_status_text, tool_body_text, tool_call_detail,
+        tool_chip_preview, tool_header, tool_op, ToolOp, COMPACT_BAR_WIDTH,
     };
 
     #[test]
@@ -2994,6 +2995,25 @@ mod tests {
         assert_eq!(only_checked(&[false, true, false]), Some(1));
         // Clicking the toggle that was checked leaves none checked.
         assert_eq!(only_checked(&[false, false, false]), None);
+    }
+
+    #[test]
+    fn the_compact_bar_stops_short_of_the_zoom_bar() {
+        // The zoom bar is centered on nothing: it hugs the right edge, 336px
+        // wide with its inset, however wide the window. The compact bar is
+        // centered, so its right end has to stay clear of it on every span
+        // down to the one where it can shrink no further (1010px: 320 of bar
+        // and the floats' room either side).
+        for span in [1010.0, 1187.0, 1280.0, 1369.0, 1370.0, 1440.0, 1920.0] {
+            let right = span / 2.0 + compact_bar_width(span) / 2.0;
+            assert!(
+                right <= span - 336.0 - 8.0,
+                "span {span}: the bar ends at {right}, over the zoom bar"
+            );
+        }
+        assert_eq!(compact_bar_width(1370.0), COMPACT_BAR_WIDTH);
+        assert_eq!(compact_bar_width(1920.0), COMPACT_BAR_WIDTH);
+        assert_eq!(compact_bar_width(1009.0), 320.0);
     }
 
     #[test]
