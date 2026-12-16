@@ -2368,10 +2368,14 @@ impl BoardView {
     }
 
     /// World-space point at the center of the visible canvas.
+    /// The world point in the middle of what the user can see: the centre of
+    /// the visible area, not of the canvas as laid out — with the AI panel
+    /// docked, the canvas's own centre is half a panel off what is in view.
     fn viewport_center_world(&self) -> WPoint {
+        let vp = self.visible_area();
         let center_screen = point(
-            self.canvas_bounds.origin.x + self.canvas_bounds.size.width * 0.5,
-            self.canvas_bounds.origin.y + self.canvas_bounds.size.height * 0.5,
+            vp.origin.x + vp.size.width * 0.5,
+            vp.origin.y + vp.size.height * 0.5,
         );
         self.camera
             .screen_to_world(center_screen, self.canvas_origin())
@@ -2901,6 +2905,11 @@ impl BoardView {
     /// width centered every page fit in a one-panel-too-narrow region and the
     /// slide sat half a panel off-center.
     fn viewport_bounds(&self, _cx: &mut Context<Self>) -> Bounds<Pixels> {
+        self.visible_area()
+    }
+
+    /// The same, for callers that already hold the view and no context.
+    fn visible_area(&self) -> Bounds<Pixels> {
         let mut b = self.canvas_bounds;
         if self.ai_panel.is_some() && self.presenting.is_none() {
             let panel_w = self.ai_panel_width();
@@ -4212,10 +4221,10 @@ impl BoardView {
         match self.page_exact_camera(i, cx) {
             Some(mut to) => {
                 if !presenting {
-                    // Editing flips keep the fit margin, and arm the
+                    // Editing flips fit the page as 适配 does, and arm the
                     // resize-follow state at the glide's endpoint.
                     let vp = self.viewport_bounds(cx);
-                    to.zoom_to_fit(self.scene.pages[i].bounds(), vp.size);
+                    fit_into_clear_area(&mut to, self.scene.pages[i].bounds(), vp);
                     self.page_fit = Some((to, (vp.size.width.to_f64(), vp.size.height.to_f64())));
                 }
                 self.animate_camera_to(to, 300, cx);
@@ -4440,7 +4449,7 @@ impl BoardView {
         };
         self.mark_dirty();
         let vp = self.viewport_bounds(cx);
-        self.camera.zoom_to_fit(rect, vp.size);
+        fit_into_clear_area(&mut self.camera, rect, vp);
         self.auto_fit = false;
         self.set_notice(
             format!("已添加第 {number} 页「{title}」（{}）", ratio.label()),
@@ -4472,23 +4481,41 @@ impl BoardView {
         cx.notify();
     }
 
-    /// 适配: fit everything on the board into the visible area, and keep
-    /// fitting it while the visible area changes — until the user pans or
-    /// zooms (see `follow_visible_area`).
+    /// Fit `bounds` into the visible area and keep fitting it while the
+    /// visible area changes — until the user pans or zooms (see
+    /// `follow_visible_area`). What gets fitted is [`Self::fit_bounds`]: the
+    /// page in view on a board with pages, everything drawn otherwise.
     fn fit_content(&mut self, cx: &mut Context<Self>) {
-        let Some(bounds) = self.scene.content_bounds() else {
-            return;
-        };
         let vp = self.viewport_bounds(cx);
-        self.camera.zoom_to_fit(bounds, vp.size);
+        match self.fit_bounds() {
+            Some(bounds) => fit_into_clear_area(&mut self.camera, bounds, vp),
+            // Nothing on the board yet: the view a new board opens with, the
+            // origin at the canvas's corner at 100%. A dead button read as
+            // 适配 not working.
+            None => self.camera = Camera::default(),
+        }
         self.auto_fit = true;
         self.auto_fit_rect = Some(visible_rect(vp));
     }
 
-    /// Fit the content again after the visible area changed, while 适配 is
-    /// still in charge. The visible area is measured from the canvas's
-    /// bounds, which only its prepaint knows — so this runs from there, once
-    /// they are up to date.
+    /// What 适配 fits. A deck is read a page at a time: fitting every page at
+    /// once shrinks them to a row of thumbnails — eight pages came to 14%.
+    /// So with pages on the board it is the page in view, or when the view is
+    /// centred between pages the nearest of them.
+    fn fit_bounds(&self) -> Option<WBounds> {
+        if !self.scene.pages.is_empty() {
+            let c = self.viewport_center_world();
+            return crate::scene::pages::nearest_page(&self.scene.pages, c.x, c.y)
+                .and_then(|i| self.scene.pages.get(i))
+                .map(crate::scene::pages::Page::bounds);
+        }
+        self.scene.content_bounds()
+    }
+
+    /// Fit again after the visible area changed, while 适配 is still in
+    /// charge. The visible area is measured from the canvas's bounds, which
+    /// only its prepaint knows — so this runs from there, once they are up to
+    /// date.
     fn follow_visible_area(&mut self, cx: &mut Context<Self>) {
         if !self.auto_fit || self.presenting.is_some() {
             return;
@@ -4498,8 +4525,8 @@ impl BoardView {
         if self.auto_fit_rect == Some(rect) {
             return;
         }
-        if let Some(bounds) = self.scene.content_bounds() {
-            self.camera.zoom_to_fit(bounds, vp.size);
+        if let Some(bounds) = self.fit_bounds() {
+            fit_into_clear_area(&mut self.camera, bounds, vp);
         }
         self.auto_fit_rect = Some(rect);
         cx.notify();
@@ -6933,7 +6960,7 @@ impl Render for BoardView {
                         if let Some(i) = self.current_page_index() {
                             if let Some(p) = self.scene.pages.get(i) {
                                 let mut cam = self.camera;
-                                cam.zoom_to_fit(p.bounds(), vp.size);
+                                fit_into_clear_area(&mut cam, p.bounds(), vp);
                                 self.camera = cam;
                                 self.page_fit = Some((cam, size));
                             }
@@ -6960,7 +6987,7 @@ impl Render for BoardView {
                     let bounds = p.bounds();
                     let vp = self.viewport_bounds(cx);
                     let mut cam = self.camera;
-                    cam.zoom_to_fit(bounds, vp.size);
+                    fit_into_clear_area(&mut cam, bounds, vp);
                     self.camera = cam;
                     // Arm resize-follow from this fit (covers exiting a show,
                     // where the fullscreen restore lands frames later).
@@ -7670,6 +7697,115 @@ fn visible_rect(vp: Bounds<Pixels>) -> (f32, f32, f32, f32) {
         f32::from(vp.size.width),
         f32::from(vp.size.height),
     )
+}
+
+/// The room a fit keeps free around what it fits, so the floating chrome
+/// stays off it: across the top of the canvas the toolbar (40px, 13px below
+/// the title bar, with its shadow), along the bottom the page, zoom and
+/// conversation bars (40px, 12px up), and air at the sides.
+const FIT_TOP_INSET: f32 = 64.0;
+const FIT_BOTTOM_INSET: f32 = 64.0;
+const FIT_SIDE_INSET: f32 = 40.0;
+
+/// Fit `bounds` into the part of the visible area `vp` that the floating
+/// chrome leaves free, centred in it: the toolbar over the top of a page and
+/// the bars over its bottom edge are what a fit is for. `zoom_to_fit`'s 15%
+/// was less than the chrome takes on a default-sized window.
+fn fit_into_clear_area(camera: &mut Camera, bounds: WBounds, vp: Bounds<Pixels>) {
+    if bounds.w <= 0.0 || bounds.h <= 0.0 {
+        return;
+    }
+    let area = Size {
+        width: (vp.size.width - px(FIT_SIDE_INSET) * 2.0).max(px(1.0)),
+        height: (vp.size.height - px(FIT_TOP_INSET) - px(FIT_BOTTOM_INSET)).max(px(1.0)),
+    };
+    camera.zoom_to_rect_exact(bounds, area);
+    // That centred `bounds` in an area of this size from the canvas's corner;
+    // the clear area is inset from it, at the sides as much one way as the
+    // other and lower down at the top.
+    camera.x -= f64::from(px(FIT_SIDE_INSET)) / camera.zoom;
+    camera.y -= f64::from(px(FIT_TOP_INSET)) / camera.zoom;
+}
+
+#[cfg(test)]
+mod fit_tests {
+    use super::{fit_into_clear_area, FIT_BOTTOM_INSET, FIT_SIDE_INSET, FIT_TOP_INSET};
+    use crate::camera::Camera;
+    use crate::scene::WBounds;
+    use gpui::{point, px, Bounds, Pixels, Size};
+
+    /// The canvas of a 1440×900 window with the AI panel docked: 1080 wide.
+    fn viewport() -> Bounds<Pixels> {
+        Bounds {
+            origin: point(px(0.0), px(0.0)),
+            size: Size {
+                width: px(1080.0),
+                height: px(900.0),
+            },
+        }
+    }
+
+    /// Where a world x and y land on the canvas.
+    fn lands(cam: &Camera, x: f64, y: f64) -> (f64, f64) {
+        ((x - cam.x) * cam.zoom, (y - cam.y) * cam.zoom)
+    }
+
+    #[test]
+    fn a_tall_page_lands_between_the_toolbar_and_the_bars() {
+        // A portrait slide: its height is what limits the fit.
+        let page = WBounds::new(2400.0, 0.0, 900.0, 1600.0);
+        let mut cam = Camera::default();
+        fit_into_clear_area(&mut cam, page, viewport());
+        let (left, top) = lands(&cam, page.x, page.y);
+        let (right, bottom) = lands(&cam, page.x + page.w, page.y + page.h);
+        assert!(
+            (top - f64::from(FIT_TOP_INSET)).abs() < 1e-6,
+            "top at {top}"
+        );
+        assert!(
+            (bottom - (900.0 - f64::from(FIT_BOTTOM_INSET))).abs() < 1e-6,
+            "bottom at {bottom}"
+        );
+        // Centred across, with the whole page on the canvas.
+        assert!((left - (1080.0 - right)).abs() < 1e-6, "{left} .. {right}");
+        assert!(left > f64::from(FIT_SIDE_INSET) && right < 1080.0 - f64::from(FIT_SIDE_INSET));
+    }
+
+    #[test]
+    fn a_wide_fit_leaves_air_at_the_sides_and_stays_centred() {
+        // Wider, in proportion, than the clear area: its width limits the fit.
+        let content = WBounds::new(-500.0, 200.0, 4000.0, 1000.0);
+        let mut cam = Camera::default();
+        fit_into_clear_area(&mut cam, content, viewport());
+        let (left, top) = lands(&cam, content.x, content.y);
+        let (right, bottom) = lands(&cam, content.x + content.w, content.y + content.h);
+        assert!(
+            (left - f64::from(FIT_SIDE_INSET)).abs() < 1e-6,
+            "left at {left}"
+        );
+        assert!(
+            (right - (1080.0 - f64::from(FIT_SIDE_INSET))).abs() < 1e-6,
+            "{right}"
+        );
+        // Centred between the toolbar and the bars, well clear of both.
+        let middle = (top + bottom) / 2.0;
+        let clear_middle =
+            f64::from(FIT_TOP_INSET + (900.0 - FIT_TOP_INSET - FIT_BOTTOM_INSET) / 2.0);
+        assert!((middle - clear_middle).abs() < 1e-6, "middle at {middle}");
+        assert!(top > f64::from(FIT_TOP_INSET));
+    }
+
+    #[test]
+    fn nothing_to_fit_moves_nothing() {
+        let before = Camera {
+            x: 30.0,
+            y: -20.0,
+            zoom: 2.0,
+        };
+        let mut cam = before;
+        fit_into_clear_area(&mut cam, WBounds::new(0.0, 0.0, 0.0, 1600.0), viewport());
+        assert_eq!((cam.x, cam.y, cam.zoom), (before.x, before.y, before.zoom));
+    }
 }
 
 /// One button of the top toolbar, as `BoardView::toolbar_buttons` lists them.

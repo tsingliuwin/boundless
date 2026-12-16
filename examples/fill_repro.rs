@@ -42,6 +42,14 @@
 //!   to within its bleed and wobble (about 4 world units), with the sidebar
 //!   closed and again with it open, which moves the canvas; and that both
 //!   washes are there, with texture. `app --show` is that app for a human.
+//! - `deck`: 适配 and 100% on a deck — the real `BoardView` on a throwaway
+//!   home with the panel docked, on a three-page board of ours with a magenta
+//!   block at every page's centre, none in view at first. Clicking the zoom
+//!   bar's 适配 through its own button must put the page in view in the
+//!   middle of the area the floating chrome leaves free — not every page at
+//!   once, as a row of thumbnails — and keep it there through a flip, a
+//!   toggle of the explorer and 100%; on an empty board it goes back to the
+//!   view a new board opens with.
 //! - `chat`: the conversation panel, as the app opens it — the real
 //!   `BoardView` on a throwaway home, the panel docked. Its transcript is
 //!   gpui-component's virtual list, which follows its latest row and keeps a
@@ -124,6 +132,7 @@ enum Mode {
     Wash,
     App,
     Chat,
+    Deck,
 }
 
 impl Mode {
@@ -136,6 +145,7 @@ impl Mode {
             Some("wash") => Mode::Wash,
             Some("app") => Mode::App,
             Some("chat") => Mode::Chat,
+            Some("deck") => Mode::Deck,
             Some(other) => {
                 eprintln!("unknown mode {other:?}; using plain");
                 Mode::Plain
@@ -147,7 +157,7 @@ impl Mode {
     fn window(&self) -> Size<Pixels> {
         let (width, height) = match self {
             Mode::Plain | Mode::Wash => (800.0, 600.0),
-            Mode::App | Mode::Chat => (1440.0, 900.0),
+            Mode::App | Mode::Chat | Mode::Deck => (1440.0, 900.0),
             Mode::Matrix | Mode::Bench => (1000.0, 700.0),
             // The app's window on this machine, so culling matches the app.
             Mode::Board => (BOARD_WINDOW.0, BOARD_WINDOW.1),
@@ -1852,6 +1862,70 @@ fn chat_seed(home: &std::path::Path) -> PathBuf {
     board
 }
 
+/// The boards of the `deck` probe: a three-page deck, every page with a
+/// magenta block at its centre — what the probe finds in the frame — seen
+/// from close up on the first page's corner, the block out of view; and,
+/// beside it, an empty board.
+const DECK_BOARD: &str = "deck.boundless";
+const DECK_EMPTY: &str = "empty.boundless";
+const DECK_MARK: (f64, f64) = (120.0, 80.0);
+
+fn deck_seed(home: &std::path::Path) -> PathBuf {
+    std::fs::write(
+        home.join("app.json"),
+        r#"{"chat_open":true,"chat_compact":false}"#,
+    )
+    .expect("app state");
+    let workspace = home.join("workspace");
+    std::fs::create_dir_all(&workspace).expect("workspace");
+    let mut scene = Scene::new();
+    for _ in 0..3 {
+        let page = {
+            let (page, _) = boundless::scene::pages::push_page(
+                &mut scene.pages,
+                None,
+                boundless::scene::pages::PageRatio::Ratio9_16,
+                boundless::scene::pages::PageEffect::Slide,
+            );
+            page.bounds()
+        };
+        scene.add(Element::new(
+            ElementKind::Rectangle,
+            WBounds::new(
+                page.x + page.w / 2.0 - DECK_MARK.0 / 2.0,
+                page.y + page.h / 2.0 - DECK_MARK.1 / 2.0,
+                DECK_MARK.0,
+                DECK_MARK.1,
+            ),
+            ElementStyle {
+                background: Some(0xff00ff),
+                fill_style: FillStyle::Solid,
+                stroke_none: true,
+                roughness: 0.0,
+                ..Default::default()
+            },
+        ));
+    }
+    // On the first page, close up on its corner: the page's block is out of
+    // view, and the page in view is the first — the deck starts at its
+    // cover, not wherever the camera was left.
+    let far = Camera {
+        x: 100.0,
+        y: 100.0,
+        zoom: 4.0,
+    };
+    let write = |name: &str, scene: &Scene| {
+        std::fs::write(
+            workspace.join(name),
+            serde_json::to_vec_pretty(&SceneFile::new(scene, far)).unwrap(),
+        )
+        .unwrap();
+    };
+    write(DECK_EMPTY, &Scene::new());
+    write(DECK_BOARD, &scene);
+    workspace.join(DECK_BOARD)
+}
+
 /// The conversation, as the store keeps it: a header binding it to the board,
 /// then one message per line. `slab_in_first` puts the code block in the first
 /// reply instead of the latest — the panel then has to open on the first
@@ -3367,7 +3441,9 @@ impl gpui::Render for FillRepro {
                     }
                     Mode::Wash => wash_frame(&wash, window),
                     // Its window's root view is the board, not this view.
-                    Mode::App | Mode::Chat => unreachable!("no FillRepro view in app mode"),
+                    Mode::App | Mode::Chat | Mode::Deck => {
+                        unreachable!("no FillRepro view in app mode")
+                    }
                     Mode::Matrix => paint_matrix(window, break_one),
                     Mode::Plain => {
                         *canvas.borrow_mut() = Some(bounds);
@@ -3410,7 +3486,9 @@ fn run(
         match mode {
             Mode::Plain | Mode::Matrix => break,
             Mode::Wash => unreachable!("run_wash drives the wash probe"),
-            Mode::App | Mode::Chat => unreachable!("the real board has its own drivers"),
+            Mode::App | Mode::Chat | Mode::Deck => {
+                unreachable!("the real board has its own drivers")
+            }
             Mode::Bench | Mode::Board => {
                 if bench.borrow().finished {
                     eprintln!("bench done");
@@ -3435,6 +3513,228 @@ fn run(
     let (passed, failed) = verify(window, &probes);
     eprintln!("fill probe ({mode:?}): {passed} passed, {failed} failed");
     u8::from(failed > 0)
+}
+
+/// 适配 and 100% on a deck, through the zoom bar's own buttons. The window is
+/// 1440×900 with the AI panel docked, so what the board fits into is known:
+/// under the 30px title bar, 1080px across, and a fit keeps 64px clear above
+/// and below (`fit_into_clear_area`). The bars' buttons are clicked where
+/// that window puts them, and where the pages' magenta blocks land is read
+/// back from the pixels.
+async fn run_deck(
+    board: Entity<BoardView>,
+    deck: PathBuf,
+    window: AnyWindowHandle,
+    cx: &mut AsyncApp,
+) -> u8 {
+    let mut report = Report {
+        passed: 0,
+        failed: 0,
+        mute: false,
+    };
+    let mut probe = ChatProbe { window, cx };
+    let scale = probe
+        .step(|window, _| window.scale_factor())
+        .await
+        .unwrap_or(1.0);
+
+    // Two clicks in a row on one spot: the second press and release count as
+    // the second of a double-click.
+    async fn double_click(probe: &mut ChatProbe<'_>, at: Point<Pixels>) {
+        for count in [1, 2] {
+            for down in [true, false] {
+                probe
+                    .step(|window, cx| {
+                        window.dispatch_event(
+                            if down {
+                                PlatformInput::MouseDown(MouseDownEvent {
+                                    button: MouseButton::Left,
+                                    position: at,
+                                    click_count: count,
+                                    ..Default::default()
+                                })
+                            } else {
+                                PlatformInput::MouseUp(MouseUpEvent {
+                                    button: MouseButton::Left,
+                                    position: at,
+                                    click_count: count,
+                                    ..Default::default()
+                                })
+                            },
+                            cx,
+                        )
+                    })
+                    .await;
+                probe.frames(40).await;
+            }
+        }
+    }
+
+    // The magenta block around the middle of the window — its centre and its
+    // size, in window px. Only the middle is looked at: the blocks of the
+    // neighbouring pages show at the window's edges once a page is in view.
+    async fn mark(probe: &mut ChatProbe<'_>, scale: f32) -> Option<(f32, f32, f32, f32)> {
+        let img = probe.frames(500).await?;
+        keep_chat_frame(&img, "deck");
+        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for (y, row) in img.enumerate_rows() {
+            let y = y as f32 / scale;
+            if !(250.0..650.0).contains(&y) {
+                continue;
+            }
+            for (x, _, p) in row {
+                let x = x as f32 / scale;
+                if !(300.0..1000.0).contains(&x) {
+                    continue;
+                }
+                let [r, g, b, _] = p.0;
+                if r > 200 && g < 90 && b > 200 {
+                    x0 = x0.min(x);
+                    x1 = x1.max(x);
+                    y0 = y0.min(y);
+                    y1 = y1.max(y);
+                }
+            }
+        }
+        (x1 >= x0).then(|| {
+            (
+                (x0 + x1) / 2.0,
+                (y0 + y1) / 2.0,
+                x1 - x0 + 1.0,
+                y1 - y0 + 1.0,
+            )
+        })
+    }
+
+    // Whether the block is the size wanted, where wanted.
+    let judge = |report: &mut Report,
+                 label: &str,
+                 found: Option<(f32, f32, f32, f32)>,
+                 size: (f32, f32),
+                 at: (f32, f32)| {
+        let ok = found.is_some_and(|(cx, cy, w, h)| {
+            (w - size.0).abs() < 2.0
+                && (h - size.1).abs() < 2.0
+                && (cx - at.0).abs() < 2.0
+                && (cy - at.1).abs() < 2.0
+        });
+        let detail = found.map_or_else(
+            || String::from("no magenta block around the middle of the window"),
+            |(cx, cy, w, h)| {
+                format!(
+                    "the page's block is {w:.1}×{h:.1}px centred at ({cx:.1}, {cy:.1}); want {:.1}×{:.1} at ({:.1}, {:.1})",
+                    size.0,
+                    size.1,
+                    at.0,
+                    at.1
+                )
+            },
+        );
+        report.check(label, ok, detail);
+    };
+    // A page is 900×1600 units, and 742px of the canvas's height are clear
+    // for it: that height limits the fit. The clear area is as high above
+    // the canvas's end as below its top, so its middle is the canvas's.
+    let fitted = (
+        (DECK_MARK.0 * 742.0 / 1600.0) as f32,
+        (DECK_MARK.1 * 742.0 / 1600.0) as f32,
+    );
+    let middle_of = |canvas_left: f32| canvas_left + (1440.0 - 360.0 - canvas_left) / 2.0;
+
+    let opened = board.clone();
+    let path = deck.clone();
+    probe
+        .step(|window, cx| opened.update(cx, |view, cx| view.open_board(path, window, cx)))
+        .await;
+    probe.frames(1200).await;
+    // Where the zoom bar's 适配 and its percentage are, with the panel
+    // docked in a 1440-wide window: the bar ends 12px short of the panel, and
+    // of its buttons those two are centred 123px and 208px back from its end.
+    // The page bar's next button is 118px from the window's left. Both bars
+    // are 33px up from the window's end.
+    let fit = point(px(1440.0 - 360.0 - 12.0 - 123.0), px(867.0));
+    let percent = point(px(1440.0 - 360.0 - 12.0 - 208.0), px(867.0));
+    let next = point(px(118.0), px(867.0));
+
+    probe.click(fit).await;
+    judge(
+        &mut report,
+        "适配 fits the page in view",
+        mark(&mut probe, scale).await,
+        fitted,
+        (middle_of(0.0), 465.0),
+    );
+
+    probe.click(next).await;
+    judge(
+        &mut report,
+        "a flip keeps to a page",
+        mark(&mut probe, scale).await,
+        fitted,
+        (middle_of(0.0), 465.0),
+    );
+
+    double_click(&mut probe, percent).await;
+    judge(
+        &mut report,
+        "100% keeps the page centred",
+        mark(&mut probe, scale).await,
+        (DECK_MARK.0 as f32, DECK_MARK.1 as f32),
+        (middle_of(0.0), 465.0),
+    );
+
+    probe.click(fit).await;
+    for (open, label) in [
+        (true, "a narrower visible area fits the page again"),
+        (false, "…and a wider one"),
+    ] {
+        let explorer = board.clone();
+        let _ = open;
+        probe
+            .step(|_, cx| explorer.update(cx, |view, cx| view.toggle_explorer(cx)))
+            .await;
+        // The explorer is 236px, and takes the canvas's left edge with it.
+        let left = if matches!(label, l if l.starts_with("a narrower")) {
+            236.0
+        } else {
+            0.0
+        };
+        judge(
+            &mut report,
+            label,
+            mark(&mut probe, scale).await,
+            fitted,
+            (middle_of(left), 465.0),
+        );
+    }
+
+    // An empty board has nothing to fit: back to the view a new board opens
+    // with, the origin at the canvas's corner at 100%.
+    probe
+        .step(|window, cx| {
+            opened.update(cx, |view, cx| {
+                view.open_board(deck.with_file_name(DECK_EMPTY), window, cx)
+            })
+        })
+        .await;
+    probe.frames(800).await;
+    let moved = probe
+        .step(|_, cx| opened.update(cx, |view, _| view.camera.zoom = 2.5))
+        .await;
+    let _ = moved;
+    probe.click(fit).await;
+    let camera = probe.step(|_, cx| opened.read(cx).camera).await;
+    report.check(
+        "适配 on an empty board goes back to the start view",
+        camera == Some(Camera::default()),
+        format!("{camera:?}"),
+    );
+
+    eprintln!(
+        "deck probe: {} passed, {} failed",
+        report.passed, report.failed
+    );
+    u8::from(report.failed > 0)
 }
 
 /// A small centered caption above the ellipse centered at (`cx`, `cy`).
@@ -3485,12 +3785,13 @@ fn main() {
     let (app_board, slab_in_first) = match mode {
         Mode::App => (Some(app_board(&sandbox_app())), false),
         Mode::Chat => (Some(chat_seed(&sandbox_app())), options.break_one),
+        Mode::Deck => (Some(deck_seed(&sandbox_app())), false),
         _ => (None, false),
     };
     if mode == Mode::Chat && show {
         chat_write_conversation(false);
     }
-    let real_app = matches!(mode, Mode::App | Mode::Chat);
+    let real_app = matches!(mode, Mode::App | Mode::Chat | Mode::Deck);
     // The 0.7+ gpui ecosystem dropped `Application::new()`; desktop apps boot
     // through the platform crate's factory (same entry point as src/main.rs).
     gpui_platform::application()
@@ -3602,6 +3903,14 @@ fn main() {
                         the_board.borrow().as_ref().unwrap().clone(),
                         app_board.as_deref().unwrap().to_path_buf(),
                         slab_in_first,
+                        window,
+                        cx,
+                    )
+                    .await
+                } else if mode == Mode::Deck {
+                    run_deck(
+                        the_board.borrow().as_ref().unwrap().clone(),
+                        app_board.as_deref().unwrap().to_path_buf(),
                         window,
                         cx,
                     )

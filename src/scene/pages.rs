@@ -183,6 +183,29 @@ pub fn page_at(pages: &[Page], x: f64, y: f64) -> Option<usize> {
         .position(|p| x >= p.x && x <= p.x + p.w && y >= p.y && y <= p.y + p.h)
 }
 
+/// The page the world point is on; off every page — in the gap between two,
+// or past either end, or above or below the row — the page nearest to it.
+pub fn nearest_page(pages: &[Page], x: f64, y: f64) -> Option<usize> {
+    if let Some(i) = page_at(pages, x, y) {
+        return Some(i);
+    }
+    pages
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| {
+            let (da, db) = (page_distance(a, x, y), page_distance(b, x, y));
+            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|(i, _)| i)
+}
+
+/// How far a point is from a page's rect, squared: 0 on the page.
+fn page_distance(page: &Page, x: f64, y: f64) -> f64 {
+    let dx = (page.x - x).max(x - (page.x + page.w)).max(0.0);
+    let dy = (page.y - y).max(y - (page.y + page.h)).max(0.0);
+    dx * dx + dy * dy
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -268,5 +291,38 @@ mod tests {
         assert_eq!(page_at(&pages, 800.0, 450.0), Some(0));
         assert_eq!(page_at(&pages, 1600.0 + PAGE_GAP + 100.0, 100.0), Some(1));
         assert_eq!(page_at(&pages, 1600.0 + PAGE_GAP / 2.0, 100.0), None); // in the gap
+    }
+
+    #[test]
+    fn nearest_page_falls_back_to_the_closest() {
+        let mut pages: Vec<Page> = Vec::new();
+        push_page(&mut pages, None, PageRatio::Ratio16_9, PageEffect::Slide);
+        push_page(&mut pages, None, PageRatio::Ratio9_16, PageEffect::Slide);
+        // On a page: that page, as `page_at` says.
+        assert_eq!(nearest_page(&pages, 800.0, 450.0), Some(0));
+        assert_eq!(
+            nearest_page(&pages, 1600.0 + PAGE_GAP + 450.0, 800.0),
+            Some(1)
+        );
+        // In the gap, nearer the second page.
+        let gap_start = 1600.0;
+        assert_eq!(
+            nearest_page(&pages, gap_start + PAGE_GAP * 0.75, 400.0),
+            Some(1)
+        );
+        // In the gap, nearer the first.
+        assert_eq!(
+            nearest_page(&pages, gap_start + PAGE_GAP * 0.25, 400.0),
+            Some(0)
+        );
+        // Past either end of the row.
+        assert_eq!(nearest_page(&pages, -5000.0, 300.0), Some(0));
+        assert_eq!(
+            nearest_page(&pages, pages[1].x + pages[1].w + 10.0, 300.0),
+            Some(1)
+        );
+        // Level with the second page but far below the row: still the nearest.
+        assert_eq!(nearest_page(&pages, pages[1].x + 100.0, 9000.0), Some(1));
+        assert_eq!(nearest_page(&[], 0.0, 0.0), None);
     }
 }
