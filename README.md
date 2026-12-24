@@ -64,7 +64,7 @@ cargo test             # 单元 + 集成测试
 cargo build --release  # 发布构建
 ```
 
-- GPUI 走 crates.io 上的 `gpui` 快照（`=0.3.0`，gpui-kit 1.0 起恢复了这个名字，此前叫 `gpui-pre`）加 `gpui-component` 1.0 组件库，两者必须配套升级；早先内嵌的 `vendor/gpui` 触摸板捏合补丁已随 crate 改名退役（见 [Cargo.toml](Cargo.toml) 末尾注释），若 macOS 捏合缩放回归需重新移植
+- GPUI 走 crates.io 上的 `gpui` 快照（`=0.3.0`，gpui-kit 1.0 起恢复了这个名字，此前叫 `gpui-pre`）加 `gpui-component` 1.1 组件库，两者必须配套升级；早先内嵌的 `vendor/gpui` 触摸板捏合补丁已随 crate 改名退役（见 [Cargo.toml](Cargo.toml) 末尾注释），若 macOS 捏合缩放回归需重新移植
 - Windows 安装器：NSIS 脚本 `installer/installer.nsi`
 - 界面驱动（调试用）：`powershell -File scripts/driver/run.ps1 smoke` 用脚本操作真实窗口并查询界面元素。运行器先构建带驱动的版本（`cargo run --features driver`）、校验二进制确实带驱动，再让窗口隐藏打开（`BOUNDLESS_DRIVER_HIDDEN=1`，不占桌面也不抢焦点），超时就结束进程。`scripts/driver/` 里还有 `explorer`（目录树）、`chat`（聊天面板）、`settings`（设置页）；后两个会发消息或保存设置，运行器会把 `BOUNDLESS_HOME` 指向放了一份连不上的 `config.json` 的临时目录——空目录首次运行会把模型设置连同 API Key 从旧配置目录拷进来。不要直接运行 `target/debug/boundless.exe` 跑脚本：`cargo test` 之后它可能是不认隐藏开关的普通构建。用法见 [docs/test-plan.md](docs/test-plan.md) 的 4.4b
 - macOS 打包：`scripts/package-macos.sh`

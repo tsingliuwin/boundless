@@ -9410,7 +9410,10 @@ impl BoardView {
                             .child(menu),
                     ),
             )
-            .with_priority(gpui_base::POPUP_PRIORITY)
+            // `layer_priority` resolves the priority against the dialog layer
+            // the host is laid out in (gpui-base 1.1). The board is the
+            // window's root, so this is the plain popup priority.
+            .with_priority(gpui_base::layer_priority(gpui_base::POPUP_PRIORITY))
             .into_any_element(),
         )
     }
