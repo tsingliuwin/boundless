@@ -210,7 +210,8 @@ gpui-kit 1.0 的驱动可以在运行中的调试版应用里模拟点击、输�
 
 - **推荐的入口是运行器**：`powershell -File scripts/driver/run.ps1 smoke`（或 `explorer`、`chat`、`settings`）。它先构建带驱动的版本，启动前校验 `target/debug/boundless.exe` 里确实有驱动代码，再隐藏运行、超时强杀。必须这么做的原因：`cargo test` 和 `cargo run --example` 会把普通构建重新链接到同一个 `target/debug/boundless.exe`，而普通构建不认隐藏开关、不读脚本、也不会自行退出——2026-12-15 直接启动它，在桌面上留了一个应用窗口。运行器的临时目录里还会放好一份连不上的 `config.json`。
 - 运行：`GPUI_KIT_DRIVER=stdin cargo run --features driver < scripts/driver/smoke.txt`。脚本一行一条命令，每条回一行 JSON；任意一条出错，应用以退出码 1 结束。
-- Windows 只支持 `stdin`（`socket:` 方式仅 macOS/Linux 有）。
+- 传输方式（`GPUI_KIT_DRIVER`）：`stdin` 读完脚本就退出；`socket:<path>` 在 macOS/Linux 是 Unix 域套接字，在 Windows 上是仅当前用户可打开的命名管道 `\\.\pipe\<path>`（gpui-kit 1.1 起；`path` 只是名字，不创建文件）。socket 方式常驻到 `quit`，一次只服务一个连接，所以能分批发命令。
+- **边看边试用 `pipe.ps1`**：`powershell -File scripts/driver/pipe.ps1 start` 让隐藏窗口常驻，之后 `send "click id:白板" "wait 300" "screenshot C:/Temp/a.png"` 每次发一批（界面状态在批次之间保留），`send -Script <文件>` 发整个脚本文件，`status` 查看会话，`stop` 结束。命令里的双引号过不了 `powershell -File`，带引号的命令放进脚本文件。保护措施和 `run.ps1` 相同（构建校验、沙箱 `config.json`、隐藏窗口，都在 `common.ps1`），另外 `-MaxMinutes` 到点（默认 30 分钟）由看门狗结束应用——会话期间应用占着 `target/debug/boundless.exe`，`cargo test` / `cargo run` 链接不了它，要先 `stop` 再构建。
 - `screenshot <路径.png>` 在 Windows 上可用（2026-12-15 实测，1440×900）：上游文档说 Windows 没有无头渲染器，但带测试支持的 D3D11 渲染器实现了读回。它截的是应用自己的帧，不含桌面上的其他窗口。
 - 元素要先登记才能被 `find` 或 `click id:…` 找到：组件库的控件自动登记，手写元素要加 `.id(..).test_support()`（`gpui_base::TestSupportExt`）。
 - 冒烟脚本会开关目录面板并重新适配画布，`explorer.txt` 还会在工作区里新建文件夹和白板，所以都要加 `BOUNDLESS_HOME=<空临时目录>`，不碰自己的工作区。
@@ -231,6 +232,9 @@ gpui-kit 1.0 的驱动可以在运行中的调试版应用里模拟点击、输�
 | U-DRV-6 | 拖动标题栏移动窗口 | 手动：按住标题栏空白处拖动；点菜单、点设置和窗口按钮不应开始拖动 | 窗口跟随指针；按钮各司其职 | P1 | ⬜ 待手动（驱动的拖动是进程内事件，走不到系统层面） |
 | U-DRV-7 | 聊天面板 | `scripts/driver/chat.txt`：悬浮条上点推理强度 → 弹出层里有低/中/高 → 点「高」→ 触发按钮标签变「高」→ 展开对话面板 → 找到「高」（选中）、「收起」、「新建」、模型标签 → 点输入框、输入、回车 → 找到错误条的关闭按钮并点掉 | 每条命令返回 `"ok":true`，退出码 0；展开后 `find label:"高"` 的回包里 `checked` 为真 | P1 | ✅（2026-12-15，Windows，隐藏窗口；24 条命令全部通过） |
 | U-DRV-8 | 设置页 | `scripts/driver/settings.txt`：打开设置 → 外观页有「跟随系统」→ 点「深色」→「深色」选中 → 点「浅色」→「浅色」选中 → 进「AI 模型」→ 找到并点「保存」→ 再找到 → 进「工作区」→ 找到「更改目录…」和「恢复默认位置」→ 关闭 | 每条命令返回 `"ok":true`，退出码 0 | P2 | ✅（2026-12-15，Windows，隐藏窗口；25 条命令全部通过） |
+| U-DRV-9 | 管道会话 | `pipe.ps1 start` → `send` 调整窗口并点「白板」→ 另一次 `send` 找目录面板、点「适配」、截图 → `send` 里夹一条不存在的 id → 再 `send` 查按钮 → 运行中再 `start` → `send -Script` 点「白板」收起面板 → `stop`。另起 `-MaxMinutes 1` 的会话放着不管；从外部结束应用后再 `send` | `start` 的 `windows` 回包 `visible:false`；第二次 `send` 里目录面板仍在（状态保留）；坏命令那条回 `"ok":false`、`send` 退出码 1，之后的 `send` 照常；运行中 `start` 退出码 2；`stop` 退出码 0，无残留进程和状态文件；到点后应用被结束、状态文件被清掉；应用被外部结束后 `send` 退出码 1 并收尾 | P2 | ✅（2026-12-23，Windows，隐藏窗口；升 gpui-kit 1.1.0 时实测） |
+
+2026-12-23 升到 gpui-kit 1.1.0 后，U-DRV-1、2、7、8 的入库脚本复跑通过（18 / 32 / 24 / 25 条命令）。
 
 ### 4.5 L5 AI Agent 评测
 

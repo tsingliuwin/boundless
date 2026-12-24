@@ -23,6 +23,10 @@
 #   4. stops the app if it has not quit when the script is done or the time
 #      is up.
 #
+# Steps 1 to 3 are common.ps1's: pipe.ps1, which keeps a session up to send
+# commands in batches instead of replaying one script, starts the app the
+# same way.
+#
 # Prints the app's exit code and how many commands came back ok, then the
 # lines that were not ok replies (panics, errors). Exits with the app's exit
 # code, or 124 for a timeout and 2 for a setup fault.
@@ -34,8 +38,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-# The repository root: two levels above this script.
-$root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+. (Join-Path $PSScriptRoot "common.ps1")
 
 # A bare name is one of the scripts here, without its extension.
 $wanted = if ([IO.Path]::GetExtension($Script)) { $Script } else { "$Script.txt" }
@@ -49,63 +52,35 @@ if (-not (Test-Path -LiteralPath $scriptPath)) {
     exit 2
 }
 if (-not $Scratch) {
-    $name = [IO.Path]::GetFileNameWithoutExtension($scriptPath)
-    $Scratch = Join-Path $env:TEMP ("boundless-driver-" + $name + "-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
+    $Scratch = Get-DriverScratchPath ([IO.Path]::GetFileNameWithoutExtension($scriptPath))
 }
-New-Item -ItemType Directory -Force -Path $Scratch | Out-Null
-'{"base_url": "http://127.0.0.1:9/v1", "api_key": "", "model": "probe", "reasoning_effort": "medium"}' |
-    Set-Content -Encoding ascii -LiteralPath (Join-Path $Scratch "config.json")
+Initialize-DriverScratch $Scratch
 
-$exe = Join-Path $root "target\debug\boundless.exe"
+# 1. and 2. The driver build, checked.
+$exe = Initialize-DriverBuild
 
-Push-Location $root
-try {
-    # 1. The driver build. Its output ends with one "Finished" line. Cargo
-    #    reports progress on stderr, which a strict PowerShell would take for
-    #    a failure: it is only the exit code that says.
-    $ErrorActionPreference = "Continue"
-    $build = & cargo build --features driver 2>&1 | ForEach-Object { "$_" }
-    $built = $LASTEXITCODE
-    $ErrorActionPreference = "Stop"
-    if ($built -ne 0) {
-        $build | Select-Object -Last 20 | Write-Host
-        Write-Host "cargo build --features driver failed"
-        exit 2
-    }
+# 3. Hidden, scripted, in the scratch folder.
+$env:BOUNDLESS_DRIVER_HIDDEN = "1"
+$env:GPUI_KIT_DRIVER = "stdin"
+$env:BOUNDLESS_HOME = $Scratch
+$out = Join-Path $Scratch "driver-out.log"
+$err = Join-Path $Scratch "driver-err.log"
+$app = Start-Process -FilePath $exe `
+    -RedirectStandardInput $scriptPath -RedirectStandardOutput $out -RedirectStandardError $err `
+    -WindowStyle Hidden -PassThru
 
-    # 2. Only a driver build knows the hidden switch. An ordinary build would
-    #    show its window and ignore the script.
-    & findstr /m /c:"BOUNDLESS_DRIVER_HIDDEN" $exe | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-        Write-Host "$exe carries no UI driver; not starting it."
-        exit 2
-    }
+# Reading the handle here lets the exit code be read after the wait
+# (Windows PowerShell 5.1 loses it otherwise).
+$null = $app.Handle
 
-    # 3. Hidden, scripted, in the scratch folder.
-    $env:BOUNDLESS_DRIVER_HIDDEN = "1"
-    $env:GPUI_KIT_DRIVER = "stdin"
-    $env:BOUNDLESS_HOME = $Scratch
-    $out = Join-Path $Scratch "driver-out.log"
-    $err = Join-Path $Scratch "driver-err.log"
-    $app = Start-Process -FilePath $exe `
-        -RedirectStandardInput $scriptPath -RedirectStandardOutput $out -RedirectStandardError $err `
-        -WindowStyle Hidden -PassThru
-
-    # Reading the handle here lets the exit code be read after the wait
-    # (Windows PowerShell 5.1 loses it otherwise).
-    $null = $app.Handle
-
-    # 4. However it ends, it ends here.
-    if ($app.WaitForExit($TimeoutSeconds * 1000)) {
-        $app.Refresh()
-        $code = $app.ExitCode
-    } else {
-        Stop-Process -Id $app.Id -Force
-        $code = 124
-        Write-Host "TIMED OUT after $TimeoutSeconds s and was stopped."
-    }
-} finally {
-    Pop-Location
+# 4. However it ends, it ends here.
+if ($app.WaitForExit($TimeoutSeconds * 1000)) {
+    $app.Refresh()
+    $code = $app.ExitCode
+} else {
+    Stop-Process -Id $app.Id -Force
+    $code = 124
+    Write-Host "TIMED OUT after $TimeoutSeconds s and was stopped."
 }
 
 $lines = @(Get-Content -LiteralPath $out -Encoding UTF8)
